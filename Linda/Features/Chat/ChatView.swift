@@ -105,7 +105,6 @@ struct ChatView: View {
         .task {
             if composer.model.isEmpty {
                 composer.model = chat.path.last(where: { !$0.isUser })?.model ?? app.selectedModelId
-                composer.codeInterpreter = app.codeInterpreterDefault
             }
             // A model picked while the chat loaded stays picked.
             let before = composer.model
@@ -121,8 +120,6 @@ struct ChatView: View {
             }
         }
         .onChange(of: app.selectedModelId) { _, new in if chat.isEmpty { composer.model = new } }
-        .onChange(of: [composer.model] + composer.also) { _, ids in chat.applyModelDefaults(models: ids, composer: composer) }
-        .onChange(of: app.models) { _, _ in chat.applyModelDefaults(models: [composer.model] + composer.also, composer: composer) }
         .onChange(of: chat.streamingMessageId) { old, new in
             // Read finished replies aloud when that's switched on.
             guard app.autoReadReplies, let old, new == nil, !showingVoice,
@@ -130,7 +127,7 @@ struct ChatView: View {
             Task { try? await speech.speak(reply.text, id: reply.id, api: api, voice: app.voice, rate: app.userSettings.playbackRate) }
         }
         .sheet(isPresented: $showingVoice) {
-            VoiceModeView(chat: chat, model: composer.model, codeInterpreter: composer.codeInterpreter)
+            VoiceModeView(chat: chat, model: composer.model, codeInterpreter: chat.codeInterpreter)
         }
         .alert("Rename Chat", isPresented: $renaming) {
             TextField("Title", text: $newTitle)

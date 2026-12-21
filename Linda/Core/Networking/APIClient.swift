@@ -531,7 +531,6 @@ final class APIClient: Sendable {
                 },
                 filterIds: (item["info"]?["meta"]?["filterIds"]?.array ?? []).compactMap(\.string),
                 defaultFilterIds: (item["info"]?["meta"]?["defaultFilterIds"]?.array ?? []).compactMap(\.string),
-                defaultFeatureIds: (item["info"]?["meta"]?["defaultFeatureIds"]?.array ?? []).compactMap(\.string),
                 actions: (item["actions"]?.array ?? []).compactMap { action in
                     guard let id = action["id"]?.string else { return nil }
                     return ModelAction(id: id, name: action["name"]?.string ?? id,
@@ -542,7 +541,9 @@ final class APIClient: Sendable {
                 toolIds: (item["info"]?["meta"]?["toolIds"]?.array ?? []).compactMap(\.string),
                 vision: item["info"]?["meta"]?["capabilities"]?["vision"]?.bool ?? true,
                 visionExplicit: item["info"]?["meta"]?["capabilities"]?["vision"]?.bool != nil,
+                webSearch: item["info"]?["meta"]?["capabilities"]?["web_search"]?.bool ?? true,
                 imageGeneration: item["info"]?["meta"]?["capabilities"]?["image_generation"]?.bool ?? true,
+                codeInterpreter: item["info"]?["meta"]?["capabilities"]?["code_interpreter"]?.bool ?? true,
                 efforts: Effort.sorted((item["reasoning"]?["supported_efforts"]?.array ?? item["openai"]?["reasoning"]?["supported_efforts"]?.array ?? []).compactMap(\.string)),
                 contextWindow: Self.contextWindow(item)
             )

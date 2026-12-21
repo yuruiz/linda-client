@@ -64,7 +64,7 @@ struct SubAgentThreadView: View {
             }
         }
         .sheet(isPresented: $showingVoice) {
-            VoiceModeView(chat: chat, model: composer.model, codeInterpreter: composer.codeInterpreter)
+            VoiceModeView(chat: chat, model: composer.model, codeInterpreter: chat.codeInterpreter)
         }
     }
 

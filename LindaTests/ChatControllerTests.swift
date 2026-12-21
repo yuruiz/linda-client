@@ -390,18 +390,6 @@ struct ChatControllerTests {
         #expect(chat.activeFilterIds(models: ["a", "b"]) == ["clean"])
     }
 
-    /// A model's Default Features (web search, image generation, code interpreter) start on in a new chat with it,
-    /// when every picked model has them, as Chat.svelte's defaultFeature.
-    @Test func aModelsDefaultFeaturesStartOn() {
-        var a = AIModel(id: "a", name: "A")
-        a.defaultFeatureIds = ["web_search", "code_interpreter"]
-        var b = AIModel(id: "b", name: "B")
-        b.defaultFeatureIds = ["web_search"]
-        #expect(ChatController.defaultFeatures([a]) == ["web_search", "code_interpreter"])
-        #expect(ChatController.defaultFeatures([a, b]) == ["web_search"])
-        #expect(ChatController.defaultFeatures([]).isEmpty)
-    }
-
     /// A new chat started in a folder that runs on its own machine uses that machine, as the web app does; the
     /// last machine picked elsewhere made the server refuse the first message ("Chats in this folder run on its machine").
     @Test func aNewChatInAFolderUsesTheFoldersMachine() throws {
@@ -415,41 +403,57 @@ struct ChatControllerTests {
         #expect(chat.machineId == "box-b")
     }
 
-    /// Picking another model applies its defaults only to switches the person hasn't changed, as the web's setDefaults
-    /// keeps the ones changed from the previous defaults; and the code interpreter stays off on a machine.
-    @Test func modelDefaultsKeepThePersonsOwnSwitches() {
+    @Test func newChatDefaultsAreLocalAndEachCanBeTurnedOff() {
+        let d = UserDefaults.standard
+        let keys = ["webSearchDefault", "imageGenerationDefault", "codeInterpreterDefault"]
+        let saved = keys.map { d.object(forKey: $0) }
+        defer { for (key, value) in zip(keys, saved) { d.set(value, forKey: key) } }
+        for key in keys { d.removeObject(forKey: key) }
+
         let app = AppModel()
-        var a = AIModel(id: "a", name: "A"); a.defaultFeatureIds = ["code_interpreter"]
-        var b = AIModel(id: "b", name: "B"); b.defaultFeatureIds = ["code_interpreter"]
-        let c = AIModel(id: "c", name: "C")
-        app.setModelsForTesting([a, b, c])
-        let chat = ChatController(app: app)
-        chat.machineId = nil
-        let before = app.codeInterpreterDefault
+        let draft = app.draft!
+        #expect(draft.webSearch && draft.imageGeneration && draft.codeInterpreter)
+        app.userSettings.defaults = ["webSearch": "never"]
+        #expect(!draft.webSearch)
+        app.userSettings.defaults = ["webSearch": "always"]
+        #expect(draft.webSearch)
+        let sent = ChatController(app: app)
+        _ = sent.showTurn(user: message("u", nil), isNewUserMessage: true, model: "a")
+        draft.imageGeneration = true
+        app.imageGenerationDefault = false
+        #expect(draft.imageGeneration)
+        app.newChat()
+        #expect(app.draft.webSearch && !app.draft.imageGeneration && app.draft.codeInterpreter)
+        app.webSearchDefault = false
         app.codeInterpreterDefault = false
-        defer { app.codeInterpreterDefault = before }
-        chat.applyModelDefaults(models: ["a"], composer: chat.composer)
-        #expect(chat.composer.codeInterpreter)
-        chat.composer.codeInterpreter = false   // the person turns it off
-        chat.applyModelDefaults(models: ["b"], composer: chat.composer)
-        #expect(!chat.composer.codeInterpreter)
-        // A switch still as the last defaults left it follows the next model's (web search, untouched, here).
-        chat.applyModelDefaults(models: ["c"], composer: chat.composer)
-        #expect(!chat.composer.codeInterpreter)
-        // A machine runs code itself: the model's default doesn't turn the interpreter on.
-        let onMachine = ChatController(app: app)
-        onMachine.machineId = "box"
-        onMachine.applyModelDefaults(models: ["a"], composer: onMachine.composer)
-        #expect(!onMachine.composer.codeInterpreter)
+        #expect(sent.webSearch && sent.imageGeneration && sent.codeInterpreter)
+        #expect(app.userSettings.unsavedKeys.isEmpty)
+        let reopened = AppModel()
+        reopened.userSettings.defaults = ["webSearch": "always"]
+        #expect(!reopened.draft.webSearch && !reopened.draft.imageGeneration && !reopened.draft.codeInterpreter)
+        reopened.draft.codeInterpreter = true
+        reopened.draft.webSearch = true
+        #expect(reopened.draft.codeInterpreter && reopened.draft.webSearch)
+        reopened.newChat()
+        #expect(!reopened.draft.codeInterpreter && !reopened.draft.webSearch)
     }
 
-    /// Web search "always" (Settings) searches in every chat, as the web's webSearchActive, not only in new ones.
-    @Test func webSearchAlwaysCoversExistingChats() {
+    @Test func existingChatKeepsItsSwitchesIncludingInterpreter() {
         let app = AppModel()
-        let chat = ChatController(app: app, chatId: "existing")
-        chat.webSearch = false
-        #expect(ChatController.webSearchActive(switchOn: false, always: true, available: true))
-        #expect(!ChatController.webSearchActive(switchOn: true, always: false, available: false))
-        #expect(ChatController.webSearchActive(switchOn: true, always: false, available: true))
+        let id = UUID().uuidString
+        defer { UserDefaults.standard.removeObject(forKey: "chat.tools." + id) }
+        let existing = ChatController(app: app, chatId: id)
+        #expect(!existing.webSearch && !existing.imageGeneration && !existing.codeInterpreter)
+        let old = #"{"webSearch":false,"imageGeneration":true,"toolIds":[],"toolsOff":[],"filterIds":[]}"#
+        UserDefaults.standard.set(Data(old.utf8), forKey: "chat.tools." + id)
+        app.userSettings.defaults = ["webSearch": "always"]
+        let chat = ChatController(app: app, chatId: id)
+        #expect(!chat.webSearch && chat.imageGeneration && !chat.codeInterpreter)
+        chat.codeInterpreter = true
+        chat.imageGeneration = false
+        let reopened = ChatController(app: app, chatId: id)
+        #expect(!reopened.webSearch && !reopened.imageGeneration && reopened.codeInterpreter)
+        reopened.codeInterpreter = false
+        #expect(ChatTools.load(id)?.codeInterpreter == false)
     }
 }

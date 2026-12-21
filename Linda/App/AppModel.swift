@@ -128,6 +128,8 @@ final class AppModel {
     var commandsReady: Bool { promptsReady && skillsReady }
     /// Toasts from plugins (`notification` events), newest last; each goes away by itself.
     private(set) var notices: [PluginNotice] = []
+    /// Older servers may omit this flag. Keep the interpreter available unless explicitly disabled.
+    var codeInterpreterAvailable: Bool { config?.features?["enable_code_interpreter"]?.bool ?? true }
     var webSearchAvailable: Bool { config?.feature("enable_web_search") ?? false }
     /// Admin Settings › Images › Image Generation (the server checks the person's permission when asked).
     var imageGenerationAvailable: Bool { config?.feature("enable_image_generation") ?? false }
@@ -289,6 +291,17 @@ final class AppModel {
     /// Set while a model stands in for a default the server doesn't list right now (its connection down), so
     /// the saved default isn't replaced and comes back with it.
     @ObservationIgnored private var standingIn = false
+    /// Linda's new-chat defaults are local. Honor a saved Open WebUI choice until changed here.
+    private var localWebSearchDefault = UserDefaults.standard.object(forKey: "webSearchDefault") as? Bool {
+        didSet { UserDefaults.standard.set(localWebSearchDefault, forKey: "webSearchDefault") }
+    }
+    var webSearchDefault: Bool {
+        get { localWebSearchDefault ?? userSettings.webSearchByDefault ?? true }
+        set { localWebSearchDefault = newValue }
+    }
+    var imageGenerationDefault = UserDefaults.standard.object(forKey: "imageGenerationDefault") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(imageGenerationDefault, forKey: "imageGenerationDefault") }
+    }
     var codeInterpreterDefault: Bool {
         didSet { UserDefaults.standard.set(codeInterpreterDefault, forKey: "codeInterpreterDefault") }
     }
@@ -330,7 +343,7 @@ final class AppModel {
         let d = UserDefaults.standard
         serverURLString = d.string(forKey: "serverURL") ?? Self.defaultServer
         selectedModelId = d.string(forKey: "defaultModel") ?? ""
-        codeInterpreterDefault = d.bool(forKey: "codeInterpreterDefault")
+        codeInterpreterDefault = d.object(forKey: "codeInterpreterDefault") as? Bool ?? true
         sendWithReturn = d.object(forKey: "sendWithReturn") as? Bool ?? true
         appearance = d.string(forKey: "appearance") ?? "system"
         draft = ChatController(app: self)
@@ -828,7 +841,6 @@ final class AppModel {
         guard self.api === api else { return }
         self.config = loadedConfig
         if let loadedConfig { userSettings.defaults = loadedConfig.ui?["default_interface_settings"]?.object ?? [:] }
-        if let draft, draft.isEmpty, userSettings.webSearchByDefault, webSearchAvailable { draft.webSearch = true }
         let loaded = await models ?? []
         guard self.api === api else { return }
         self.models = loaded.sorted { ($0.isCloudBridge ? 1 : 0, $0.name) < ($1.isCloudBridge ? 1 : 0, $1.name) }
@@ -1447,6 +1459,7 @@ final class AppModel {
     #if DEBUG
     /// Tests: a server to talk to, without signing in.
     func useForTesting(api: APIClient) { self.api = api }
+    func setConfigForTesting(_ config: ServerConfig) { self.config = config }
     func setModelsForTesting(_ list: [AIModel]) { models = list }
     func setFoldersForTesting(_ list: [ChatFolder]) { folders = list }
 

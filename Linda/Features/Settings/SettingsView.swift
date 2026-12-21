@@ -410,13 +410,14 @@ private struct GeneralSettings: View {
                     Toggle("Send with Return", isOn: $app.sendWithReturn).labelsHidden().toggleStyle(.switch)
                 }
                 #endif
-                SettingRow("Code interpreter", detail: "Turn it on for new chats by default.") {
+                SettingRow("Code interpreter", detail: "Turn it on for new chats when available and no machine is selected.") {
                     Toggle("Code interpreter", isOn: $app.codeInterpreterDefault).labelsHidden().toggleStyle(.switch)
                 }
-                if app.webSearchAvailable {
-                    SettingRow("Web search", tag: "Server", detail: "Turn web search on for new chats by default.") {
-                        Toggle("Web search", isOn: $prefs.webSearchByDefault).labelsHidden().toggleStyle(.switch)
-                    }
+                SettingRow("Web search", detail: "Turn it on for new chats when available.") {
+                    Toggle("Web search", isOn: $app.webSearchDefault).labelsHidden().toggleStyle(.switch)
+                }
+                SettingRow("Image generation", detail: "Turn it on for new chats when available.") {
+                    Toggle("Image generation", isOn: $app.imageGenerationDefault).labelsHidden().toggleStyle(.switch)
                 }
                 SettingRow("Documents and slides", detail: "Let the model write documents and slide decks that open beside the chat.") {
                     Toggle("Documents and slides", isOn: $documents).labelsHidden().toggleStyle(.switch)

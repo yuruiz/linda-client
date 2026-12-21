@@ -510,7 +510,7 @@ struct MessageRow: View {
                 .disabled(chat.isStreaming)
                 .uiTestID("reply.retry")
             if chat.offersContinue(message, isLatest: isLatest) {
-                Button { Task { await chat.continueReply(message, codeInterpreter: composer.codeInterpreter) } } label: {
+                Button { Task { await chat.continueReply(message, codeInterpreter: chat.codeInterpreter) } } label: {
                     Image(systemName: "arrow.right.to.line")
                 }
                 .tip("Continue Response").accessibilityLabel("Continue Response").uiTestID("reply.continue")
@@ -630,7 +630,7 @@ struct MessageRow: View {
         let text = SkillMentions.outgoing(editText, mentions: editMentions)
         isEditing = false
         Task { await chat.edit(message, newText: text, model: composer.model, also: composer.also,
-                               codeInterpreter: composer.codeInterpreter) }
+                               codeInterpreter: chat.codeInterpreter) }
     }
 
     /// The question turned into an editable field in place, as in Open WebUI.
@@ -695,7 +695,7 @@ struct MessageRow: View {
         }
         if isLatest { return sendPrompt(text) }
         Task { await chat.send(text, attachments: [], model: composer.model, also: composer.also,
-                               codeInterpreter: composer.codeInterpreter, after: message.id) }
+                               codeInterpreter: chat.codeInterpreter, after: message.id) }
     }
 
     private func sendPrompt(_ text: String) {
@@ -703,11 +703,11 @@ struct MessageRow: View {
             composer.text = ""
         }
         Task { await chat.send(text, attachments: [], model: composer.model, also: composer.also,
-                               codeInterpreter: composer.codeInterpreter) }
+                               codeInterpreter: chat.codeInterpreter) }
     }
 
     private func regenerate(guidance: String? = nil) {
-        Task { await chat.regenerate(message, model: composer.model, also: composer.also, codeInterpreter: composer.codeInterpreter,
+        Task { await chat.regenerate(message, model: composer.model, also: composer.also, codeInterpreter: chat.codeInterpreter,
                                      guidance: guidance) }
     }
 

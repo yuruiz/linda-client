@@ -227,10 +227,10 @@ final class UserSettings {
         get { bool("keepFollowUpPrompts", false) }
         set { set("keepFollowUpPrompts", .bool(newValue)) }
     }
-    /// Web search starts on in new chats ("always"), or off (unset).
-    var webSearchByDefault: Bool {
-        get { ui["webSearch"]?.string == "always" }
-        set { set("webSearch", newValue ? .string("always") : nil) }
+    /// Older Linda versions removed the key for Off, indistinguishable from never set.
+    var webSearchByDefault: Bool? {
+        if let mode = ui["webSearch"]?.string { return mode == "always" }
+        return ui["webSearch"]?.bool
     }
     var responseAutoCopy: Bool {
         get { bool("responseAutoCopy", false) }

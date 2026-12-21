@@ -15,7 +15,6 @@ final class ComposerState {
     var model = ""
     /// Models picked beside `model` (the model menu's checkboxes): each answers, side by side.
     var also: [String] = []
-    var codeInterpreter = false
     /// Set while editing an earlier question (sends as a new branch).
     var editing: ChatMessage?
     /// Text picked from a reply with Reply; it goes out as a quote above the message.
@@ -554,18 +553,16 @@ struct ChatBar: View {
     }
 
     private var activeToolCount: Int {
-        (state.codeInterpreter ? 1 : 0) + (chat.webSearchActive ? 1 : 0) + (imagesUsable && chat.imageGeneration ? 1 : 0) + (chat.onePassword ? 1 : 0) + chat.activeToolIds(models: [state.model] + state.also).count + chat.activeFilterIds(models: [state.model] + state.also).count
+        let models = [state.model] + state.also
+        let available = chat.toolAvailability(models: models)
+        let builtIn = [available.codeInterpreter && chat.codeInterpreter, available.webSearch && chat.webSearch,
+                       available.imageGeneration && chat.imageGeneration, chat.onePassword]
+        return builtIn.filter { $0 }.count + chat.activeToolIds(models: models).count + chat.activeFilterIds(models: models).count
     }
 
-    /// Image generation needs it on for the server (and the person) and on for the chosen model.
-    private var imagesUsable: Bool {
-        app.imageGenerationAvailable && (app.models.first { $0.id == state.model }?.imageGeneration ?? true)
-    }
-
-    private var imagesDetail: String? {
-        if !app.imageGenerationAvailable { return "Turned off on the server" }
-        if !imagesUsable { return "Turned off for this model" }
-        return nil
+    private func toolDetail(available: Bool, server: Bool) -> String? {
+        if !server { return "Turned off on the server" }
+        return available ? nil : "Turned off for a selected model"
     }
 
     /// Code interpreter, web search and plugins, each switched on for this chat (the machine has its own picker).
@@ -589,20 +586,24 @@ struct ChatBar: View {
     /// Tools panel: one row per tool with its icon and a switch.
     @ViewBuilder private var toolsPanel: some View {
         VStack(alignment: .leading, spacing: 0) {
+            let available = chat.toolAvailability(models: [state.model] + state.also)
             PanelToggleRow(title: "Code interpreter",
-                           isOn: Binding(get: { state.codeInterpreter }, set: { state.codeInterpreter = $0 })) {
+                           detail: chat.machineId != nil ? "The selected machine runs code" :
+                               toolDetail(available: available.codeInterpreter, server: app.codeInterpreterAvailable),
+                           isOn: Binding(get: { available.codeInterpreter && chat.codeInterpreter }, set: { chat.codeInterpreter = $0 }),
+                           enabled: available.codeInterpreter) {
                 Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: 13, weight: .light)).foregroundStyle(Palette.text)
             }
             PanelToggleRow(title: "Web search",
-                           detail: app.webSearchAvailable ? nil : "Turned off on the server",
-                           isOn: Binding(get: { chat.webSearchActive }, set: { chat.webSearch = $0 }),
-                           enabled: app.webSearchAvailable) {
+                           detail: toolDetail(available: available.webSearch, server: app.webSearchAvailable),
+                           isOn: Binding(get: { available.webSearch && chat.webSearch }, set: { chat.webSearch = $0 }),
+                           enabled: available.webSearch) {
                 Image(systemName: "globe").font(.system(size: 15, weight: .light)).foregroundStyle(Palette.text)
             }
             PanelToggleRow(title: "Image generation",
-                           detail: imagesDetail,
-                           isOn: Binding(get: { imagesUsable && chat.imageGeneration }, set: { chat.imageGeneration = $0 }),
-                           enabled: imagesUsable) {
+                           detail: toolDetail(available: available.imageGeneration, server: app.imageGenerationAvailable),
+                           isOn: Binding(get: { available.imageGeneration && chat.imageGeneration }, set: { chat.imageGeneration = $0 }),
+                           enabled: available.imageGeneration) {
                 Image(systemName: "photo").font(.system(size: 14, weight: .light)).foregroundStyle(Palette.text)
             }
             PanelToggleRow(title: "1Password",
@@ -685,7 +686,7 @@ struct ChatBar: View {
             // Written while a reply is coming: wait in the queue.
             guard state.editing == nil else { return }
             chat.enqueue(state.outgoingText, attachments: state.attachments, model: state.model, also: state.also,
-                         codeInterpreter: state.codeInterpreter)
+                         codeInterpreter: chat.codeInterpreter)
             state.text = ""
             state.quote = nil
             state.mentions = []
@@ -702,10 +703,10 @@ struct ChatBar: View {
         state.editing = nil
         Task {
             if let editing {
-                await chat.edit(editing, newText: text, model: state.model, also: state.also, codeInterpreter: state.codeInterpreter)
+                await chat.edit(editing, newText: text, model: state.model, also: state.also, codeInterpreter: chat.codeInterpreter)
             } else {
                 await chat.send(text, attachments: attachments, model: state.model, also: state.also,
-                                codeInterpreter: state.codeInterpreter)
+                                codeInterpreter: chat.codeInterpreter)
             }
         }
     }

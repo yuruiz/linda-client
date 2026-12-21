@@ -43,6 +43,62 @@ struct ChatRequestTests {
         #expect(again.imageGeneration == true)
     }
 
+    @Test func chatToolsRespectOverridesAndCapabilitiesInEveryRequest() throws {
+        let app = AppModel()
+        let api = APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t")
+        let unrestricted = try #require(api.model(from: ["id": "a", "info": ["meta": [
+            "defaultFeatureIds": ["web_search", "image_generation", "code_interpreter"]
+        ]]]))
+        let restricted = try #require(api.model(from: ["id": "b", "info": ["meta": ["capabilities": [
+            "web_search": false, "image_generation": false, "code_interpreter": false
+        ]]]]))
+        app.setModelsForTesting([unrestricted, restricted])
+        app.setConfigForTesting(ServerConfig(features: ["enable_web_search": true, "enable_image_generation": true]))
+        app.userSettings.defaults = ["webSearch": "always"]
+        app.newChat()
+        let chat = app.draft!
+        chat.machineId = nil
+        chat.composer.model = "a" // Quick Ask sets its own model before any view appears.
+        func features(_ models: [String]) -> JSONValue? {
+            chat.completionBody(user: message("u", nil), replies: ChatController.turnReplies(models: models),
+                                history: [], codeInterpreter: chat.codeInterpreter, files: [], branch: [])["features"]
+        }
+        chat.webSearch = true
+        chat.imageGeneration = true
+        chat.codeInterpreter = true
+        let on = features(["a"])
+        #expect(on?["web_search"]?.bool == true && on?["image_generation"]?.bool == true && on?["code_interpreter"]?.bool == true)
+        let mixed = features(["a", "b"])
+        #expect(mixed?["web_search"]?.bool == false && mixed?["image_generation"] == nil && mixed?["code_interpreter"]?.bool == false)
+        // Regeneration can replace a column with a model absent from the question's saved list.
+        var original = message("u", nil)
+        original.models = ["a", "c"]
+        let regenerated = chat.completionBody(user: original, replies: ChatController.turnReplies(models: ["b"]),
+                                              history: [], codeInterpreter: true, files: [], branch: [])
+        #expect(regenerated["features"] == mixed)
+        chat.machineId = "machine"
+        let machine = features(["a"])
+        #expect(machine?["code_interpreter"]?.bool == false && machine?["web_search"]?.bool == true)
+        chat.machineId = nil
+        #expect(features(["a"]) == on)
+        chat.webSearch = false
+        chat.imageGeneration = false
+        chat.codeInterpreter = false
+        chat.composer.model = "b"
+        #expect(features([chat.composer.model]) == mixed)
+        chat.composer.model = "a"
+        #expect(features([chat.composer.model]) == mixed)
+        let queued = chat.completionBody(user: message("u", nil), replies: ChatController.turnReplies(models: ["a"]),
+                                         history: [], codeInterpreter: true, files: [], branch: [])
+        #expect(queued["features"] == mixed)
+        chat.webSearch = true
+        chat.imageGeneration = true
+        chat.codeInterpreter = true
+        app.setConfigForTesting(ServerConfig(features: ["enable_web_search": false, "enable_image_generation": false,
+                                                       "enable_code_interpreter": false]))
+        #expect(features(["a"]) == mixed)
+    }
+
     // MARK: History
 
     @Test func historyIsTheStoredBranch() {

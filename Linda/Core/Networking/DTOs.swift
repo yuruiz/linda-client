@@ -229,8 +229,6 @@ struct AIModel: Identifiable, Hashable, Sendable {
     var filterIds: [String] = []
     /// Switchable filters that start switched on in a new chat (model editor › Default filters).
     var defaultFilterIds: [String] = []
-    /// Features that start on in a new chat with this model (model editor › Default Features).
-    var defaultFeatureIds: [String] = []
     /// Action buttons the model offers under its replies (functions of type action).
     var actions: [ModelAction] = []
     /// A Pipe function's model (or one model of a manifold), served by a function on the server.
@@ -241,8 +239,10 @@ struct AIModel: Identifiable, Hashable, Sendable {
     var vision = true
     /// Whether the model's info has any capabilities set at all (an unset Vision may still be a text-only model).
     var visionExplicit = false
-    /// Open WebUI's Image Generation capability (model editor › Capabilities); unset means on, as in Open WebUI.
+    /// Built-in tool capabilities default to on when the model does not specify them.
+    var webSearch = true
     var imageGeneration = true
+    var codeInterpreter = true
     /// Reasoning efforts the model server says it accepts (`reasoning.supported_efforts`), lowest first.
     var efforts: [String] = []
     /// The model's context window in tokens, when the server or its Open WebUI settings say.

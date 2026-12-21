@@ -56,10 +56,23 @@ final class ChatController: Identifiable {
     @ObservationIgnored var branchPointMessageId: String?
     /// Whether the chat is archived, as last read from the server.
     var archived = false
-    /// Per-chat switches from the composer's tools menu.
-    var webSearch = false { didSet { saveTools() } }
-    /// Open WebUI's Image button: without it the server never gives the model its generate_image tool.
-    var imageGeneration = false { didSet { saveTools() } }
+    /// Untouched draft switches follow Settings, including preferences loaded after the draft was created.
+    /// Keep the choice separate from availability so changing models or machines doesn't erase it.
+    private var webSearchChoice: Bool?
+    private var imageGenerationChoice: Bool?
+    private var codeInterpreterChoice: Bool?
+    var webSearch: Bool {
+        get { webSearchChoice ?? app?.webSearchDefault ?? false }
+        set { webSearchChoice = newValue; saveTools() }
+    }
+    var imageGeneration: Bool {
+        get { imageGenerationChoice ?? app?.imageGenerationDefault ?? false }
+        set { imageGenerationChoice = newValue; saveTools() }
+    }
+    var codeInterpreter: Bool {
+        get { codeInterpreterChoice ?? app?.codeInterpreterDefault ?? false }
+        set { codeInterpreterChoice = newValue; saveTools() }
+    }
     var toolIds: Set<String> = [] { didSet { saveTools() } }
     /// The model's own tools the person switched off in this chat.
     var toolsOff: Set<String> = [] { didSet { saveTools() } }
@@ -128,42 +141,14 @@ final class ChatController: Identifiable {
     /// switched off, limited to filters the model offers (as Open WebUI's composer keeps them).
     func activeFilterIds(model: String) -> Set<String> { activeFilterIds(models: [model]) }
 
-    /// The features every one of these models starts with on (Chat.svelte's defaultFeature).
-    /// Whether a turn searches the web, as Chat.svelte's webSearchActive: the switch, or Settings' "always", while
-    /// the server offers web search.
-    static func webSearchActive(switchOn: Bool, always: Bool, available: Bool) -> Bool {
-        available && (switchOn || always)
+    /// A turn shares one features payload across all its models. A model default is never a capability.
+    func toolAvailability(models ids: [String]) -> (webSearch: Bool, imageGeneration: Bool, codeInterpreter: Bool) {
+        guard let app else { return (false, false, false) }
+        let models = ids.compactMap { id in app.models.first { $0.id == id } }
+        return (app.webSearchAvailable && models.allSatisfy(\.webSearch),
+                app.imageGenerationAvailable && models.allSatisfy(\.imageGeneration),
+                app.codeInterpreterAvailable && machineId == nil && models.allSatisfy(\.codeInterpreter))
     }
-    var webSearchActive: Bool {
-        guard let app else { return webSearch }
-        return Self.webSearchActive(switchOn: webSearch, always: app.userSettings.webSearchByDefault, available: app.webSearchAvailable)
-    }
-
-    static func defaultFeatures(_ models: [AIModel]) -> Set<String> {
-        guard let first = models.first else { return [] }
-        return models.dropFirst().reduce(Set(first.defaultFeatureIds)) { $0.intersection($1.defaultFeatureIds) }
-    }
-
-    /// A new chat's switches as its models start them: their Default Features, with Linda's own defaults (web search
-    /// always, the code interpreter default) still on. The person's own switching wins once the chat has begun.
-    /// A switch the person changed from the defaults last applied keeps their choice, as the web's setDefaults does;
-    /// with a machine the code interpreter stays off (the machine runs code).
-    func applyModelDefaults(models ids: [String], composer: ComposerState) {
-        guard let app, chatId == nil, isEmpty else { return }
-        let features = Self.defaultFeatures(ids.compactMap { id in app.models.first { $0.id == id } })
-        let next = SwitchDefaults(
-            webSearch: (features.contains("web_search") || app.userSettings.webSearchByDefault) && app.webSearchAvailable,
-            imageGeneration: features.contains("image_generation") && app.imageGenerationAvailable,
-            codeInterpreter: (features.contains("code_interpreter") || app.codeInterpreterDefault) && machineId == nil)
-        let last = appliedDefaults
-        if last == nil || webSearch == last?.webSearch { webSearch = next.webSearch }
-        if last == nil || imageGeneration == last?.imageGeneration { imageGeneration = next.imageGeneration }
-        if last == nil || composer.codeInterpreter == last?.codeInterpreter { composer.codeInterpreter = next.codeInterpreter }
-        appliedDefaults = next
-    }
-    struct SwitchDefaults: Equatable { var webSearch, imageGeneration, codeInterpreter: Bool }
-    /// The switches as the models' defaults last set them in this new chat.
-    @ObservationIgnored private var appliedDefaults: SwitchDefaults?
 
     /// The switchable filters on for a turn asked of these models, each model's defaults merged as Chat.svelte does.
     func activeFilterIds(models: [String]) -> Set<String> {
@@ -180,7 +165,8 @@ final class ChatController: Identifiable {
     /// The chat's tool switches are kept on this device, so they survive a relaunch.
     private func saveTools() {
         guard let chatId, !restoringTools else { return }
-        ChatTools.save(chatId, ChatTools(webSearch: webSearch, imageGeneration: imageGeneration, toolIds: toolIds, toolsOff: toolsOff,
+        ChatTools.save(chatId, ChatTools(webSearch: webSearch, imageGeneration: imageGeneration,
+                                         codeInterpreter: codeInterpreter, toolIds: toolIds, toolsOff: toolsOff,
                                          machineId: machineId, filterIds: filterIds, filtersOff: filtersOff,
                                          skillIds: skillIds))
     }
@@ -190,6 +176,7 @@ final class ChatController: Identifiable {
         restoringTools = true
         webSearch = saved.webSearch
         imageGeneration = saved.imageGeneration ?? false
+        codeInterpreter = saved.codeInterpreter ?? false
         toolIds = saved.toolIds
         toolsOff = saved.toolsOff
         machineId = saved.machineId
@@ -349,9 +336,15 @@ final class ChatController: Identifiable {
         self.app = app
         self.chatId = chatId
         if let chatId { onePassword = OnePasswordChats.isOn(chatId) }
-        restoreTools()
-        if chatId == nil { machineId = UserDefaults.standard.string(forKey: Self.lastMachineKey) }
-        if chatId == nil, app.userSettings.webSearchByDefault, app.webSearchAvailable { webSearch = true }
+        if chatId == nil {
+            machineId = UserDefaults.standard.string(forKey: Self.lastMachineKey)
+        } else {
+            // Existing chats without a local record keep their previous behavior.
+            webSearchChoice = app.userSettings.webSearchByDefault == true
+            imageGenerationChoice = false
+            codeInterpreterChoice = false
+            restoreTools()
+        }
     }
 
     var isStreaming: Bool { streamingMessageId != nil }
@@ -1077,6 +1070,12 @@ final class ChatController: Identifiable {
     func showReplies(user: ChatMessage, isNewUserMessage: Bool, replies: [TurnReply]) -> [String] {
         let ids = replies.map(\.id)
         guard let followed = ids.last else { return [] }
+        // Freeze the draft defaults before the first turn can suspend or Settings can change.
+        if chatId == nil, isEmpty {
+            webSearchChoice = webSearch
+            imageGenerationChoice = imageGeneration
+            codeInterpreterChoice = codeInterpreter
+        }
         var userMessage = user
         if isNewUserMessage {
             if let parent = user.parentId { messages[parent]?.childrenIds.append(user.id) }
@@ -1305,16 +1304,20 @@ final class ChatController: Identifiable {
     }
 
     /// The completion request for a turn, as the web app's sendMessageSocket builds it.
-    private func completionBody(user: ChatMessage, replies: [TurnReply], history: [JSONValue],
-                                codeInterpreter: Bool, files: [JSONValue], branch: [ChatMessage], firstExchange: Bool = false) -> [String: JSONValue] {
+    func completionBody(user: ChatMessage, replies: [TurnReply], history: [JSONValue],
+                        codeInterpreter: Bool, files: [JSONValue], branch: [ChatMessage], firstExchange: Bool = false) -> [String: JSONValue] {
         guard let app, let model = replies.first?.model else { return [:] }
         // A new version of one reply keeps the question's models, so its replies stay side by side.
-        let askedModels = user.models.count > 1 ? user.models : replies.map(\.model)
+        let replyModels = replies.map(\.model)
+        let askedModels = user.models.count > 1 ? user.models : replyModels
         let userPayload = Self.userMessagePayload(user, models: askedModels, files: files)
 
         let prefs = app.userSettings
-        let features = Self.features(codeInterpreter: codeInterpreter, webSearch: webSearchActive,
-                                     imageGeneration: imageGeneration && app.imageGenerationAvailable,
+        // A regeneration can target a different model from the original question.
+        let available = toolAvailability(models: user.models.count > 1 ? user.models + replyModels : replyModels)
+        let features = Self.features(codeInterpreter: codeInterpreter && self.codeInterpreter && available.codeInterpreter,
+                                     webSearch: webSearch && available.webSearch,
+                                     imageGeneration: imageGeneration && available.imageGeneration,
                                      memory: app.memoryEnabled, voice: sendingVoiceTurn)
         var body: [String: JSONValue] = [
             "model": .string(model),
@@ -2376,11 +2379,12 @@ extension ChatController {
     }
 }
 
-/// Which chats have 1Password switched on.
+/// Locally saved choices for a chat.
 struct ChatTools: Codable {
     var webSearch: Bool
     /// Added later: saved switches from before it have none.
     var imageGeneration: Bool?
+    var codeInterpreter: Bool?
     var toolIds: Set<String>
     var toolsOff: Set<String>
     var machineId: String?

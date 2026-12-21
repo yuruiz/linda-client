@@ -14,7 +14,7 @@ struct UserSettingsTests {
         s.defaults = ["insertFollowUpPrompt": true, "keepFollowUpPrompts": true]
         #expect(s.insertFollowUpPrompt && s.keepFollowUpPrompts)
         s.defaults = [:]
-        #expect(!s.webSearchByDefault && !s.responseAutoCopy && !s.speechAutoSend)
+        #expect(s.webSearchByDefault == nil && !s.responseAutoCopy && !s.speechAutoSend)
         #expect(s.playbackRate == 1 && s.voice.isEmpty && s.systemPrompt.isEmpty)
         #expect(s.memory(serverDefault: true) && !s.memory(serverDefault: false))
     }
@@ -22,18 +22,24 @@ struct UserSettingsTests {
     @Test func keysUseTheWebAppsShapes() {
         let s = UserSettings()
         s.titleAuto = false
-        s.webSearchByDefault = true
         s.playbackRate = 1.5
         s.speechLanguage = "de"
         s.setVoice("nova", serverDefault: "alloy")
         #expect(s.ui["title"]?["auto"]?.bool == false)
-        #expect(s.ui["webSearch"]?.string == "always")
         #expect(s.ui["audio"]?["tts"]?["playbackRate"]?.double == 1.5)
         #expect(s.ui["audio"]?["tts"]?["voice"]?.string == "nova")
         #expect(s.ui["audio"]?["tts"]?["defaultVoice"]?.string == "alloy")
         #expect(s.ui["audio"]?["stt"]?["language"]?.string == "de")
-        s.webSearchByDefault = false
-        #expect(s.ui["webSearch"] == nil)
+    }
+
+    @Test func legacyWebSearchPreference() {
+        let s = UserSettings()
+        s.defaults = ["webSearch": "always"]
+        #expect(s.webSearchByDefault == true)
+        s.set("webSearch", "never")
+        #expect(s.webSearchByDefault == false)
+        s.set("webSearch", false)
+        #expect(s.webSearchByDefault == false)
     }
 
     @Test func requestParamsLeaveLindasOwnControlsAlone() {

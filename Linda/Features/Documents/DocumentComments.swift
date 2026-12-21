@@ -286,7 +286,7 @@ nonisolated enum DocumentCommentStore {
         markSent(threadID)
         await chat.liveDocumentEdit?.flush()
         await chat.send(message, attachments: [], model: chat.composer.model, also: chat.composer.also,
-                        codeInterpreter: chat.composer.codeInterpreter)
+                        codeInterpreter: chat.codeInterpreter)
     }
 
     /// The model writing a reply to the thread now, by name: while the chat streams a reply begun after the thread
