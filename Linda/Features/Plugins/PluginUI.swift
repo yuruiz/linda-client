@@ -437,11 +437,13 @@ struct AuthorizedImage: View {
     }
 
     private func load() async {
-        var request = URLRequest(url: url)
-        if let api = app.api, let token = api.token, Self.sameOrigin(url, api.baseURL) {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let fetched: Data?
+        if let api = app.api {
+            fetched = try? await api.markdownImage(url.absoluteString)
+        } else {
+            fetched = (try? await URLSession.shared.data(for: URLRequest(url: url)))?.0
         }
-        guard let (data, _) = try? await URLSession.shared.data(for: request), let picture = ImageFileView.still(data) else {
+        guard let data = fetched, let picture = ImageFileView.still(data) else {
             failed = true
             return
         }
@@ -450,15 +452,7 @@ struct AuthorizedImage: View {
     }
 
     /// The session token only goes to the server itself: same scheme, host and port (default ports filled in).
-    static func sameOrigin(_ a: URL, _ b: URL) -> Bool {
-        func origin(_ url: URL) -> (String, String, Int)? {
-            guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else { return nil }
-            let port = url.port ?? (scheme == "https" ? 443 : scheme == "http" ? 80 : -1)
-            return (scheme, host, port)
-        }
-        guard let x = origin(a), let y = origin(b) else { return false }
-        return x == y
-    }
+    static func sameOrigin(_ a: URL, _ b: URL) -> Bool { APIClient.sameOrigin(a, b) }
 }
 
 // MARK: - Follow-ups

@@ -3,49 +3,77 @@ import Security
 
 /// Stores the Open WebUI token in the Keychain, synced through iCloud Keychain
 /// so the Mac and iPhone share one sign-in.
-enum Keychain {
+nonisolated enum Keychain {
     private static let service = "Linda.OpenWebUI"
 
     /// Saves `value`, updating the item in place when it exists (so a failed write never loses the old one).
+    /// When `sync` is false, only the device-local Keychain item is matched or created, so a local credential
+    /// (such as a rotating refresh token) can never overwrite or join an iCloud-synced item.
     /// Returns whether the value was stored.
     @discardableResult
     static func save(_ value: String, account: String, sync: Bool = true) -> Bool {
         let data = Data(value.utf8)
+        if sync {
+            let status = saveItem(data, account: account, synchronizable: true)
+            if status == errSecSuccess {
+                // Remove any stale local fallback item so `load(account:)` never shadows the synced value.
+                delete(account: account, sync: false)
+                return true
+            }
+            // Builds without the iCloud Keychain entitlement fall back to a local item.
+            guard status == errSecMissingEntitlement || status == errSecUnimplemented else {
+                print("Linda: Keychain save failed (\(status))")
+                return false
+            }
+            return saveItem(data, account: account, synchronizable: false) == errSecSuccess
+        }
+        return saveItem(data, account: account, synchronizable: false) == errSecSuccess
+    }
+
+    private static func saveItem(_ data: Data, account: String, synchronizable: Bool) -> OSStatus {
+        let syncAttr: CFBoolean = synchronizable ? kCFBooleanTrue! : kCFBooleanFalse!
         let match: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+            kSecAttrSynchronizable as String: syncAttr,
         ]
         let updated = SecItemUpdate(match as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if updated == errSecSuccess { return true }
+        if updated == errSecSuccess { return updated }
         guard updated == errSecItemNotFound else {
-            print("Linda: Keychain update failed (\(updated))")
-            return false
+            if !synchronizable { print("Linda: Keychain update failed (\(updated))") }
+            return updated
         }
+        #if os(macOS)
+        let accessible = kSecAttrAccessibleAfterFirstUnlock
+        #else
+        // On iOS, keep device-local items (rotating refresh tokens) out of backups and Quick Start transfers.
+        let accessible = synchronizable ? kSecAttrAccessibleAfterFirstUnlock : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        #endif
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: sync ? kCFBooleanTrue! : kCFBooleanFalse!,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            kSecAttrSynchronizable as String: syncAttr,
+            kSecAttrAccessible as String: accessible,
             kSecValueData as String: data,
         ]
-        if SecItemAdd(query as CFDictionary, nil) == errSecSuccess { return true }
-        // Builds without the iCloud Keychain entitlement fall back to a local item.
-        var local = query
-        local.removeValue(forKey: kSecAttrSynchronizable as String)
-        let status = SecItemAdd(local as CFDictionary, nil)
-        if status != errSecSuccess { print("Linda: Keychain save failed (\(status))") }
-        return status == errSecSuccess
+        let status = SecItemAdd(query as CFDictionary, nil)
+        if status != errSecSuccess, !synchronizable { print("Linda: Keychain save failed (\(status))") }
+        return status
     }
 
-    static func load(account: String) -> String? {
+    static func load(account: String, sync: Bool? = nil) -> String? {
+        if let sync { return loadItem(account: account, synchronizable: sync) }
+        return loadItem(account: account, synchronizable: true) ?? loadItem(account: account, synchronizable: false)
+    }
+
+    private static func loadItem(account: String, synchronizable: Bool) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+            kSecAttrSynchronizable as String: synchronizable ? kCFBooleanTrue! : kCFBooleanFalse!,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
@@ -67,12 +95,13 @@ enum Keychain {
         return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
     }
 
-    static func delete(account: String) {
+    static func delete(account: String, sync: Bool? = nil) {
+        let syncAttr: Any = sync.map { $0 ? kCFBooleanTrue! : kCFBooleanFalse! } ?? kSecAttrSynchronizableAny
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+            kSecAttrSynchronizable as String: syncAttr,
         ]
         SecItemDelete(query as CFDictionary)
     }

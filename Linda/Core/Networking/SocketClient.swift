@@ -17,6 +17,18 @@ final class SocketClient {
     /// Called after the socket connects again following a drop: events sent in the gap are lost, so
     /// anything shown from them (the chat list, a streaming reply) should be reloaded.
     var onReconnect: (() -> Void)?
+    /// Called when the server disconnects or refuses the socket (`41` / `44`), giving the owner a chance
+    /// to refresh an expired access token before reconnecting.
+    var onAuthFailure: (() async -> String?)?
+    #if DEBUG
+    /// Observed by tests to verify outgoing Engine.IO / Socket.IO frames.
+    var onOutgoingPacket: ((String) -> Void)?
+    var hasScheduledReconnect: Bool { reconnectTask != nil }
+    var currentReconnectAttempt: Int { reconnectAttempt }
+    #endif
+
+    /// The token currently used for handshakes and `user-join`.
+    var currentToken: String? { token }
 
     private var task: URLSessionWebSocketTask?
     private var baseURL: URL?
@@ -43,7 +55,18 @@ final class SocketClient {
         self.token = token
         stopped = false
         hadSession = false
+        reconnectAttempt = 0
         open()
+    }
+
+    /// Updates the access token after a renewable session refresh. If the socket is currently
+    /// connected, re-authenticates the live connection in place via `user-join` so Open WebUI's
+    /// periodic socket auth check sees the fresh token without dropping the connection.
+    func updateToken(_ newToken: String) {
+        guard token != newToken else { return }
+        token = newToken
+        guard !stopped, isConnected else { return }
+        emit("user-join", ["auth": ["token": .string(newToken)]])
     }
 
     func disconnect() {
@@ -151,21 +174,33 @@ final class SocketClient {
         }
     }
 
-    private func scheduleReconnect() {
+    private func scheduleReconnect(refreshAuth: Bool = false) {
         isConnected = false
         sessionId = nil
         stopTimers()
-        task = nil
+        if let old = task { task = nil; old.cancel(with: .goingAway, reason: nil) }
         // Whoever waits for a connection shouldn't wait out the backoff.
         flushWaiters()
         guard !stopped else { return }
         reconnectAttempt += 1
-        let delay = min(30.0, pow(2.0, Double(min(reconnectAttempt, 5))))
+        let immediateAuth = refreshAuth && onAuthFailure != nil && reconnectAttempt == 1
+        let delay = immediateAuth ? 0.0 : min(30.0, pow(2.0, Double(min(reconnectAttempt, 5))))
         reconnectTask?.cancel()
         reconnectTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled else { return }
-            self?.open()
+            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+            guard let self, !Task.isCancelled, !self.stopped else { return }
+            if refreshAuth, let onAuthFailure = self.onAuthFailure {
+                let refreshed = await onAuthFailure()
+                guard !Task.isCancelled, !self.stopped else { return }
+                if let refreshed, !refreshed.isEmpty {
+                    self.token = refreshed
+                } else if immediateAuth {
+                    // Transient refresh failure (5xx/offline): retry with exponential backoff.
+                    self.scheduleReconnect(refreshAuth: true)
+                    return
+                }
+            }
+            self.open()
         }
     }
 
@@ -188,6 +223,9 @@ final class SocketClient {
     }
 
     private func write(_ text: String) {
+        #if DEBUG
+        onOutgoingPacket?(text)
+        #endif
         task?.send(.string(text)) { _ in }
     }
 
@@ -252,14 +290,15 @@ final class SocketClient {
             } else {
                 onEvent?(data)
             }
-        case "1": // The server ended the session (a role or password change, a user-join it refused): reconnect at
-            // once, as the web app does on "io server disconnect". Left alone, the id stays and no event comes again.
-            reconnectAttempt = 0
-            open()
-        case "4": // connect error (bad token)
-            isConnected = false
-            sessionId = nil
-            flushWaiters()
+        case "1": // Server disconnect (role/password change, or expired token on periodic socket auth).
+            if onAuthFailure != nil {
+                scheduleReconnect(refreshAuth: true)
+            } else {
+                reconnectAttempt = 0
+                open()
+            }
+        case "4": // Connect error (bad or expired token, or transient server restart).
+            scheduleReconnect(refreshAuth: onAuthFailure != nil)
         default:
             break
         }

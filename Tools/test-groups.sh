@@ -36,7 +36,7 @@ groups[settings]="UserSettingsTests AppUpdaterTests"
 groups[themes]="AppThemeTests"                         # the app's color themes (Settings › Appearance)
 groups[plugins]="PluginEventTests PluginModelTests ValveFieldTests ScriptRunnerTests PluginStabilityTests SkillTests SecretsProcessTests"
 groups[workspace]="WorkspaceTests SkillTests"
-groups[sign-in-session]="SessionTests"
+groups[sign-in-session]="SessionTests SignInTests KeychainTests StubServerTests"
 groups[network]="APIClientTests SocketTests JSONValueDecodingTests NumericParsingTests"
 groups[long]=""  # UI only: the long-thread test, opt-in
 
@@ -64,11 +64,12 @@ group_for() {
     *ReplyContent*|*Reasoning*|*Citations*|*ServerMessage*) echo reply-content ;;
     *ChatController*) echo chat-turns stop ;;
     *Features/Chat/*) echo chat-turns ;;
-    *AppModel*|*Keychain*|*LindaApp*) echo sign-in-session ;;
+    *AppModel*|*Keychain*|*LindaApp*|*SSOSignIn*|*SignInView*) echo sign-in-session ;;
     *Plugin*|*Valve*|*Skill*|*Secrets*) echo plugins ;;
     *Workspace*) echo workspace ;;
     *Settings*|*AppUpdater*) echo settings ;;
     *APIClient*|*Socket*|*JSON*|*Session*) echo network ;;
+    LindaTests/RenewableSessionTests.swift) echo StubServerTests ;;
     LindaTests/*) basename "$1" .swift ;;
   esac
 }

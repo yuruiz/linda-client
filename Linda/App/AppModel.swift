@@ -46,6 +46,11 @@ final class AppModel {
     /// Whether a delete's failure means the chat is already gone: Open WebUI answers 404 for a chat it doesn't have.
     static func chatAlreadyGone(status: Int?) -> Bool { status == 404 }
 
+    /// Whether a `/api/v1/auths/sessions` failure means the server doesn't offer renewable native sessions.
+    static func sessionUpgradeShouldDegrade(status: Int?) -> Bool {
+        status.map { [403, 404, 405, 501].contains($0) } ?? false
+    }
+
     /// A 401 from `sender` ends the session only when it came from the session in use.
     static func unauthorizedEndsSession(sender: ObjectIdentifier?, current: ObjectIdentifier?, phase: Phase) -> Bool {
         phase == .signedIn && sender != nil && sender == current
@@ -345,24 +350,41 @@ final class AppModel {
         }
     }
     @ObservationIgnored private var unauthorizedObserver: NSObjectProtocol?
+    @ObservationIgnored private var proactiveRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var launchAPI: APIClient?
 
     private func sessionRejected(by sender: ObjectIdentifier?) {
         guard Self.unauthorizedEndsSession(sender: sender, current: api.map(ObjectIdentifier.init), phase: phase) else { return }
-        let stored = (api?.baseURL ?? serverURL).flatMap { Keychain.load(account: $0.absoluteString) }
-        if Self.storedSessionIsNewer(rejected: api?.token, stored: stored) {
-            // Another device signed in again since: keep its session and go on with it.
-            signOutLocally(deletingSession: false)
-            phase = .starting
-            Task { await start() }
-            return
+        if api?.isRenewableSession != true {
+            let stored = (api?.baseURL ?? serverURL).flatMap { Keychain.load(account: $0.absoluteString) }
+            if Self.storedSessionIsNewer(rejected: api?.token, stored: stored) {
+                // Another device signed in again since: keep its session and go on with it.
+                signOutLocally(deletingSession: false)
+                phase = .starting
+                Task { await start() }
+                return
+            }
         }
         signOutLocally()
         lastError = "Your session expired. Sign in again."
     }
 
-    /// Back in the foreground: reconnect at once if the socket went quiet, and catch up on what was missed.
+    /// Back in the foreground: refresh an expiring renewable session first, then reconnect the socket
+    /// and catch up on what was missed.
     func resyncAfterResume() {
         guard phase == .signedIn else { return }
+        if let api, api.isRenewableSession {
+            Task { [weak self, weak api] in
+                guard let self, let api, self.api === api, self.phase == .signedIn else { return }
+                do { _ = try await api.refreshIfNeeded() }
+                catch let error as APIError where error.status == 401 { return }
+                catch {}
+                guard self.api === api, self.phase == .signedIn else { return }
+                self.socket.reconnectNow()
+                self.resyncStreams()
+            }
+            return
+        }
         socket.reconnectNow()
         resyncStreams()
     }
@@ -414,65 +436,126 @@ final class AppModel {
 
     // MARK: Session
 
+    private func makeRenewableClient(url: URL, session: StoredSession) -> APIClient {
+        weak var created: APIClient?
+        let client = APIClient(baseURL: url, session: session, onTokenUpdate: { [weak self] updated in
+            guard let self, let created, self.api === created else { return }
+            self.user?.token = updated.accessToken
+            self.socket.updateToken(updated.accessToken)
+        })
+        created = client
+        return client
+    }
+
+    /// Clears this device's renewable session and any local legacy token for `url`, preserving an
+    /// iCloud-synced legacy token for other devices while keeping this device signed out of it.
+    private func forgetRenewableSession(for url: URL) {
+        SessionStore.deleteLocal(for: url)
+        Keychain.delete(account: url.absoluteString, sync: false)
+        if Keychain.isSynced(account: url.absoluteString) {
+            UserDefaults.standard.set(true, forKey: Self.signedOutKey(url))
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.signedOutKey(url))
+        }
+    }
+
+    private func scheduleProactiveRefresh(for api: APIClient) {
+        proactiveRefreshTask?.cancel(); proactiveRefreshTask = nil
+        guard api.isRenewableSession else { return }
+        proactiveRefreshTask = Task { @MainActor [weak self, weak api] in
+            var minDelay: TimeInterval = 1
+            while !Task.isCancelled {
+                let delay: TimeInterval? = {
+                    guard let self, let api, self.api === api, self.phase == .signedIn,
+                          let expiresAt = api.accessExpiresAt else { return nil }
+                    return max(minDelay, expiresAt - APIClient.defaultRefreshLeeway - Date().timeIntervalSince1970)
+                }()
+                guard let delay else { return }
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled, let self, let api, self.api === api, self.phase == .signedIn else { return }
+                do {
+                    _ = try await api.refreshIfNeeded()
+                    // Avoid a 1 Hz spin if device clock skew or a short server TTL leaves expiresAt inside leeway.
+                    let remaining = (api.accessExpiresAt ?? 0) - APIClient.defaultRefreshLeeway - Date().timeIntervalSince1970
+                    minDelay = remaining <= 1 ? 30 : 1
+                } catch let error as APIError where error.status == 401 {
+                    return
+                } catch {
+                    minDelay = 30
+                }
+            }
+        }
+    }
+
     /// Restores the saved session. Runs only at launch or to retry an offline launch, so the window's
     /// `.task` running again (a reopened window) leaves a working or signed-out session alone.
     func start() async {
         guard phase == .starting || phase == .offline, !launching else { return }
         launching = true
-        defer { launching = false }
+        defer { launching = false; launchAPI = nil }
         guard let url = serverURL else { phase = .signedOut; return }
         #if DEBUG
         // LINDA_SIGNIN: the sign-in page, without touching the saved session (=verify, enroll or recover
         // opens it at that authenticator step).
         if ProcessInfo.processInfo.environment["LINDA_SIGNIN"] != nil { phase = .signedOut; return }
         #endif
-        // Logged out here while the session stays for the person's other devices: back to the sign-in page.
+        let candidate: (api: APIClient, deleteOnReject: () -> Void)? = {
+            if let local = SessionStore.loadLocal(for: url) {
+                return (makeRenewableClient(url: url, session: local), { self.forgetRenewableSession(for: url) })
+            }
+            if UserDefaults.standard.bool(forKey: Self.signedOutKey(url)), Keychain.load(account: url.absoluteString) != nil {
+                return nil
+            }
+            if let token = Keychain.load(account: url.absoluteString) {
+                return (APIClient(baseURL: url, token: token), { Keychain.delete(account: url.absoluteString) })
+            }
+            return nil
+        }()
+        if let candidate {
+            phase = .starting
+            launchAPI = candidate.api
+            do {
+                var user = try await candidate.api.sessionUser()
+                guard phase == .starting, launchAPI === candidate.api else { return }
+                user.token = candidate.api.token
+                lastError = nil
+                await signedIn(api: candidate.api, user: user)
+            } catch {
+                guard phase == .starting, launchAPI === candidate.api else { return }
+                let outcome = Self.launchFailure(status: (error as? APIError)?.status)
+                if outcome.deleteToken { candidate.deleteOnReject() } else { lastError = error.localizedDescription }
+                phase = outcome.phase
+            }
+            return
+        }
+        // Logged out of a shared legacy session, or no saved session: fall back to 1Password API key if configured.
         if UserDefaults.standard.bool(forKey: Self.signedOutKey(url)), Keychain.load(account: url.absoluteString) != nil {
             phase = .signedOut
             return
         }
-        guard let token = Keychain.load(account: url.absoluteString) else {
-            // No session: sign in with the API key from the vault, when one is set up.
-            guard !secrets.openWebUIKeyRef.isEmpty else { phase = .signedOut; return }
-            // Starting (a spinner) while it signs in, so Use Another Account can't race it.
-            phase = .starting
-            let key: String
-            do {
-                key = try await secrets.resolve(secrets.openWebUIKeyRef)
-            } catch {
-                // No vault token, op missing, the secret gone: retrying won't help, so the sign-in page says why.
-                lastError = error.localizedDescription
+        guard !secrets.openWebUIKeyRef.isEmpty else { phase = .signedOut; return }
+        phase = .starting
+        let key: String
+        do {
+            key = try await secrets.resolve(secrets.openWebUIKeyRef)
+        } catch {
+            lastError = error.localizedDescription
+            phase = .signedOut
+            return
+        }
+        let api = APIClient(baseURL: url, token: key)
+        do {
+            var user = try await api.sessionUser()
+            user.token = key
+            await signedIn(api: api, user: user)
+        } catch {
+            let failure = error as? APIError
+            if let refusal = Self.apiKeyRefusal(status: failure?.status, message: failure?.message) {
+                lastError = refusal
                 phase = .signedOut
                 return
             }
-            let api = APIClient(baseURL: url, token: key)
-            do {
-                var user = try await api.sessionUser()
-                user.token = key
-                await signedIn(api: api, user: user)
-            } catch {
-                let failure = error as? APIError
-                if let refusal = Self.apiKeyRefusal(status: failure?.status, message: failure?.message) {
-                    lastError = refusal
-                    phase = .signedOut
-                    return
-                }
-                // As with a saved session: only a rejected key signs out; no network is Offline, to retry.
-                phase = Self.launchFailure(status: failure?.status).phase
-            }
-            return
-        }
-        phase = .starting
-        let api = APIClient(baseURL: url, token: token)
-        do {
-            var user = try await api.sessionUser()
-            user.token = token
-            lastError = nil
-            await signedIn(api: api, user: user)
-        } catch {
-            let outcome = Self.launchFailure(status: (error as? APIError)?.status)
-            if outcome.deleteToken { Keychain.delete(account: url.absoluteString) } else { lastError = error.localizedDescription }
-            phase = outcome.phase
+            phase = Self.launchFailure(status: failure?.status).phase
         }
     }
     @ObservationIgnored private var launching = false
@@ -503,7 +586,44 @@ final class AppModel {
         return (try await finishSignIn(answer.step, server: url), [], nil)
     }
 
-    /// Signs in with a session token the server gave another way (single sign-on's cookie).
+    /// Starts a PKCE device authorization request for SSO on Open WebUI v0.14.2+; nil means legacy cookie fallback.
+    func beginSSODeviceAuthorization(for provider: SSOProvider) async throws -> (request: PKCEAuthRequest, url: URL)? {
+        let p = PKCE.generateParameters()
+        do {
+            let sid = try await APIClient(baseURL: provider.server, token: nil).createAuthorizationRequest(
+                name: SessionStore.deviceName(), redirectURI: p.redirectURI, state: p.state, codeChallenge: p.challenge)
+            let req = PKCEAuthRequest(sessionId: sid, codeVerifier: p.verifier, state: p.state, redirectURI: p.redirectURI)
+            return (req, req.authorizeURL(server: provider.server, providerId: provider.id))
+        } catch let error as APIError where Self.sessionUpgradeShouldDegrade(status: error.status) {
+            return nil
+        }
+    }
+
+    func completeSSODeviceAuthorization(_ request: PKCEAuthRequest, code: String, server url: URL? = nil) async throws {
+        guard let url = url ?? serverURL else { throw APIError(status: 0, message: "Enter a valid server address.") }
+        let stored = try await APIClient(baseURL: url, token: nil).exchangeAuthorizationCode(
+            sessionId: request.sessionId, code: code, codeVerifier: request.codeVerifier, redirectURI: request.redirectURI).stored
+        // Validate the account before persisting the renewable session (so a pending account never writes Keychain
+        // and a refresh during sessionUser() can't be overwritten by the pre-refresh `stored` snapshot).
+        let user = try await APIClient(baseURL: url, token: stored.accessToken).sessionUser()
+        if user.role == "pending" { throw APIError(status: 403, message: Self.pendingMessage) }
+        await activateRenewableSession(stored, user: user, url: url)
+    }
+
+    private func activateRenewableSession(_ session: StoredSession, user: SessionUser, url: URL) async {
+        // Clear any pre-upgrade device-local legacy token (without touching an iCloud-synced item on other devices).
+        Keychain.delete(account: url.absoluteString, sync: false)
+        if !SessionStore.saveLocal(session, for: url) {
+            print("Linda: couldn't save the session to the Keychain; it will last until Linda quits")
+        }
+        UserDefaults.standard.removeObject(forKey: Self.signedOutKey(url))
+        let api = makeRenewableClient(url: url, session: session)
+        var signedUser = user
+        signedUser.token = api.token
+        await signedIn(api: api, user: signedUser)
+    }
+
+    /// Signs in with a session token the server gave another way (legacy single sign-on's cookie).
     func signIn(token: String) async throws {
         guard let url = serverURL else { throw APIError(status: 0, message: "Enter a valid server address.") }
         var user = try await APIClient(baseURL: url, token: token).sessionUser()
@@ -520,12 +640,19 @@ final class AppModel {
         case .session(let user):
             guard let token = user.token else { throw APIError(status: 0, message: "The server did not return a session.") }
             if user.role == "pending" { throw APIError(status: 403, message: Self.pendingMessage) }
-            if !Keychain.save(token, account: url.absoluteString) {
-                print("Linda: couldn't save the session to the Keychain; it will last until Linda quits")
+            do {
+                let stored = try await APIClient(baseURL: url, token: token).createNativeSession(name: SessionStore.deviceName()).stored
+                await activateRenewableSession(stored, user: user, url: url)
+                return nil
+            } catch let error as APIError where Self.sessionUpgradeShouldDegrade(status: error.status) {
+                SessionStore.deleteLocal(for: url)
+                if !Keychain.save(token, account: url.absoluteString) {
+                    print("Linda: couldn't save the session to the Keychain; it will last until Linda quits")
+                }
+                UserDefaults.standard.removeObject(forKey: Self.signedOutKey(url))
+                await signedIn(api: APIClient(baseURL: url, token: token), user: user)
+                return nil
             }
-            UserDefaults.standard.removeObject(forKey: Self.signedOutKey(url))
-            await signedIn(api: APIClient(baseURL: url, token: token), user: user)
-            return nil
         }
     }
 
@@ -549,7 +676,12 @@ final class AppModel {
         self.api = api
         self.user = user
         phase = .signedIn
+        socket.onAuthFailure = api.isRenewableSession ? { [weak self, weak api] in
+            guard let self, let api, self.api === api, self.phase == .signedIn else { return nil }
+            return try? await api.forceRefresh()
+        } : nil
         if let token = api.token { socket.connect(baseURL: api.baseURL, token: token) }
+        scheduleProactiveRefresh(for: api)
         await refreshAll()
         #if DEBUG
         // LINDA_PROBE: what the server offers as plugins, for checking tool and function support.
@@ -588,8 +720,13 @@ final class AppModel {
     }
 
     /// Whether this server's session is shared with the person's other devices through iCloud Keychain.
+    /// Renewable sessions (Open WebUI v0.14.2+) are always device-local so refresh rotation never collides.
     var sessionIsShared: Bool {
-        guard let url = api?.baseURL ?? serverURL else { return false }
+        if let api {
+            return api.isRenewableSession ? false : Keychain.isSynced(account: api.baseURL.absoluteString)
+        }
+        guard let url = serverURL else { return false }
+        if Keychain.load(account: SessionStore.localAccount(for: url), sync: false) != nil { return false }
         return Keychain.isSynced(account: url.absoluteString)
     }
 
@@ -599,20 +736,37 @@ final class AppModel {
     func signOut(everywhere: Bool = false) async {
         let old = api
         guard let url = old?.baseURL ?? serverURL else { signOutLocally(); return }
+        let isLocal = old?.isRenewableSession ?? (Keychain.load(account: SessionStore.localAccount(for: url), sync: false) != nil)
+        if isLocal {
+            signOutLocally(localRenewable: true)
+            if let old { Task { await old.signOut() } }
+            return
+        }
         if Self.signOutKeepsSession(shared: Keychain.isSynced(account: url.absoluteString), everywhere: everywhere) {
             UserDefaults.standard.set(true, forKey: Self.signedOutKey(url))
             signOutLocally(deletingSession: false)
             return
         }
         UserDefaults.standard.removeObject(forKey: Self.signedOutKey(url))
-        signOutLocally()
+        signOutLocally(localRenewable: false)
         if let old { Task { await old.signOut() } }
     }
 
     /// Forgets the session and everything loaded for it, without calling the server.
-    private func signOutLocally(deletingSession: Bool = true) {
+    private func signOutLocally(deletingSession: Bool = true, localRenewable: Bool? = nil) {
         let old = api
-        if deletingSession, let url = old?.baseURL ?? serverURL { Keychain.delete(account: url.absoluteString) }
+        proactiveRefreshTask?.cancel(); proactiveRefreshTask = nil
+        socket.onAuthFailure = nil
+        old?.invalidateSession()
+        launchAPI?.invalidateSession(); launchAPI = nil
+        if deletingSession, let url = old?.baseURL ?? serverURL {
+            let isLocal = localRenewable ?? (old?.isRenewableSession ?? (Keychain.load(account: SessionStore.localAccount(for: url), sync: false) != nil))
+            if isLocal {
+                forgetRenewableSession(for: url)
+            } else {
+                Keychain.delete(account: url.absoluteString)
+            }
+        }
         // Questions the server is waiting on are declined before their chats (and the socket) go.
         for controller in unsavedChats + Array(controllers.values) { Self.declineQuestions(of: controller) }
         socket.disconnect()

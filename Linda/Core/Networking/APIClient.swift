@@ -10,15 +10,143 @@ struct APIError: LocalizedError, Sendable {
 
 /// Thin async wrapper over Open WebUI's REST API.
 final class APIClient: Sendable {
+    static let defaultRefreshLeeway: TimeInterval = 60
+
     let baseURL: URL
-    let token: String?
+    private let staticToken: String?
+    private let refreshLeeway: TimeInterval
+    private let now: () -> Date
+    private let persistSession: ((StoredSession) -> Bool)?
+    private let onTokenUpdate: ((StoredSession) -> Void)?
+    private var storedSession: StoredSession?
+    private var inFlightRefresh: Task<String, Error>?
+    private var sessionInvalidated = false
+    private var sessionNeedsPersist = false
+
+    var token: String? { storedSession?.accessToken ?? staticToken }
+    var isRenewableSession: Bool { storedSession?.isRenewable == true }
+    var accessExpiresAt: TimeInterval? { storedSession?.accessExpiresAt }
 
     init(baseURL: URL, token: String?) {
         self.baseURL = baseURL
-        self.token = token
+        self.staticToken = token
+        self.refreshLeeway = Self.defaultRefreshLeeway
+        self.now = { Date() }
+        self.persistSession = nil
+        self.onTokenUpdate = nil
+    }
+
+    init(baseURL: URL, session: StoredSession, refreshLeeway: TimeInterval = APIClient.defaultRefreshLeeway,
+         now: @escaping () -> Date = { Date() }, persist: ((StoredSession) -> Bool)? = nil,
+         onTokenUpdate: ((StoredSession) -> Void)? = nil) {
+        self.baseURL = baseURL
+        self.staticToken = nil
+        self.storedSession = session
+        self.refreshLeeway = refreshLeeway
+        self.now = now
+        self.persistSession = persist ?? { SessionStore.saveLocal($0, for: baseURL) }
+        self.onTokenUpdate = onTokenUpdate
     }
 
     func withToken(_ token: String?) -> APIClient { APIClient(baseURL: baseURL, token: token) }
+
+    /// Flushes any rotated credentials whose previous Keychain write failed.
+    @discardableResult
+    private func flushPendingPersist() -> Bool {
+        guard sessionNeedsPersist, let session = storedSession else { return true }
+        guard persistSession?(session) != false else { return false }
+        sessionNeedsPersist = false
+        return true
+    }
+
+    /// Proactively refreshes when within `refreshLeeway` of `accessExpiresAt`.
+    @discardableResult
+    func refreshIfNeeded() async throws -> String? {
+        guard let session = storedSession, session.isRenewable else { return token }
+        flushPendingPersist()
+        guard session.needsProactiveRefresh(at: now(), leeway: refreshLeeway) else { return session.accessToken }
+        return try await runRefresh()
+    }
+
+    /// Forces a single-flight refresh (e.g. after a socket auth disconnect).
+    @discardableResult
+    func forceRefresh() async throws -> String? {
+        guard isRenewableSession else { return token }
+        return try await runRefresh()
+    }
+
+    /// Stops any in-flight refresh from persisting credentials or notifying listeners after sign-out.
+    func invalidateSession() {
+        sessionInvalidated = true
+        inFlightRefresh?.cancel()
+        inFlightRefresh = nil
+    }
+
+    private func refreshAfterUnauthorized(failedToken: String) async throws -> String {
+        guard let session = storedSession else { throw CancellationError() }
+        if session.accessToken != failedToken, !session.needsProactiveRefresh(at: now(), leeway: refreshLeeway) {
+            return session.accessToken
+        }
+        return try await runRefresh()
+    }
+
+    /// Single-flight refresh with persisted `request_id` so crashes or dropped connections retry idempotently.
+    private func runRefresh() async throws -> String {
+        guard !sessionInvalidated else { throw CancellationError() }
+        if let existing = inFlightRefresh { return try await existing.value }
+        guard var session = storedSession, let refreshToken = session.refreshToken, !refreshToken.isEmpty else {
+            return token ?? ""
+        }
+        // Never rotate again while a previous rotation is still unpersisted in the Keychain.
+        guard flushPendingPersist() else {
+            throw APIError(status: 0, message: "Couldn't save your session to the Keychain.")
+        }
+        let requestId = session.pendingRefreshRequestId?.isEmpty == false ? session.pendingRefreshRequestId! : UUID().uuidString.lowercased()
+        if session.pendingRefreshRequestId != requestId {
+            var pending = session
+            pending.pendingRefreshRequestId = requestId
+            guard persistSession?(pending) != false else {
+                throw APIError(status: 0, message: "Couldn't save your session to the Keychain.")
+            }
+            session = pending
+            storedSession = pending
+        }
+        let task = Task<String, Error> {
+            defer { self.inFlightRefresh = nil }
+            var req = URLRequest(url: baseURL.appending(path: "/api/v1/auths/sessions/refresh"))
+            req.httpMethod = "POST"
+            req.httpShouldHandleCookies = false
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONEncoder().encode(["refresh_token": refreshToken, "request_id": requestId])
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard !self.sessionInvalidated else { throw CancellationError() }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(status) else {
+                let error = Self.apiError(status: status, data: data)
+                if status == 401 { NotificationCenter.default.post(name: Self.unauthorizedNotification, object: self) }
+                throw error
+            }
+            let updated = try JSONDecoder().decode(SessionCredentials.self, from: data).stored
+            self.storedSession = updated
+            self.sessionNeedsPersist = (self.persistSession?(updated) == false)
+            if self.sessionNeedsPersist {
+                print("Linda: couldn't persist the rotated session to the Keychain; will retry")
+            }
+            self.onTokenUpdate?(updated)
+            return updated.accessToken
+        }
+        inFlightRefresh = task
+        return try await task.value
+    }
+
+    private static func apiError(status: Int, data: Data) -> APIError {
+        var message = HTTPURLResponse.localizedString(forStatusCode: status).capitalized
+        if let json = try? JSONDecoder().decode(JSONValue.self, from: data) {
+            message = json["detail"]?.string ?? json["detail"]?[0]?["msg"]?.string ?? json["message"]?.string ?? message
+        }
+        return APIError(status: status, message: message)
+    }
 
     /// Posted (with this client as `object`) when a request that carried a token gets 401: the session expired or was revoked.
     static let unauthorizedNotification = Notification.Name("Linda.unauthorized")
@@ -32,6 +160,7 @@ final class APIClient: Sendable {
         }
         var req = URLRequest(url: components.url!)
         req.httpMethod = method
+        req.httpShouldHandleCookies = false
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         return req
@@ -39,21 +168,35 @@ final class APIClient: Sendable {
 
     /// `reportsUnauthorized` false keeps a 401 from ending the session: Open WebUI also answers 401 when
     /// the account lacks a permission, as the workspace routes do.
-    fileprivate func send(_ req: URLRequest, reportsUnauthorized: Bool = true) async throws -> Data {
-        let (data, response) = try await URLSession.shared.data(for: req)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(status) else {
-            if status == 401, reportsUnauthorized, req.value(forHTTPHeaderField: "Authorization") != nil,
-               await sessionIsRejected() {
+    fileprivate func send(_ req: URLRequest, reportsUnauthorized: Bool = true, retriesAuth: Bool = true) async throws -> Data {
+        try await sendWithResponse(req, reportsUnauthorized: reportsUnauthorized, retriesAuth: retriesAuth).data
+    }
+
+    fileprivate func sendWithResponse(_ req: URLRequest, reportsUnauthorized: Bool = true, retriesAuth: Bool = true) async throws -> (data: Data, response: HTTPURLResponse) {
+        var request = req
+        request.httpShouldHandleCookies = false
+        let usesAuth = request.value(forHTTPHeaderField: "Authorization") != nil
+        var sentToken = request.value(forHTTPHeaderField: "Authorization").flatMap { $0.hasPrefix("Bearer ") ? String($0.dropFirst(7)) : nil }
+        if usesAuth, retriesAuth, isRenewableSession, let fresh = try await refreshIfNeeded() {
+            request.setValue("Bearer \(fresh)", forHTTPHeaderField: "Authorization")
+            sentToken = fresh
+        }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        guard (200..<300).contains(status), let http else {
+            if status == 401, usesAuth, retriesAuth, isRenewableSession, let sentToken {
+                let refreshed = try await refreshAfterUnauthorized(failedToken: sentToken)
+                var retried = request
+                retried.setValue("Bearer \(refreshed)", forHTTPHeaderField: "Authorization")
+                return try await sendWithResponse(retried, reportsUnauthorized: reportsUnauthorized, retriesAuth: false)
+            }
+            if status == 401, reportsUnauthorized, usesAuth, await sessionIsRejected() {
                 NotificationCenter.default.post(name: Self.unauthorizedNotification, object: self)
             }
-            var message = HTTPURLResponse.localizedString(forStatusCode: status).capitalized
-            if let json = try? JSONDecoder().decode(JSONValue.self, from: data) {
-                message = json["detail"]?.string ?? json["detail"]?[0]?["msg"]?.string ?? json["message"]?.string ?? message
-            }
-            throw APIError(status: status, message: message)
+            throw Self.apiError(status: status, data: data)
         }
-        return data
+        return (data, http)
     }
 
     /// Whether the server rejects the session itself. Open WebUI also answers 401 for a route the account
@@ -61,7 +204,7 @@ final class APIClient: Sendable {
     /// ends the session only when the session check answers 401 too; no answer keeps it.
     private func sessionIsRejected() async -> Bool {
         do {
-            _ = try await send(request("GET", "/api/v1/auths/"), reportsUnauthorized: false)
+            _ = try await send(request("GET", "/api/v1/auths/"), reportsUnauthorized: false, retriesAuth: false)
             return false
         } catch let error as APIError {
             return error.status == 401
@@ -183,7 +326,7 @@ final class APIClient: Sendable {
         var req = request("GET", "/api/v1/machines")
         req.url = req.url.flatMap { URL(string: $0.absoluteString + "/\(escaped)/files/cwd") }
         req.timeoutInterval = 6
-        return (try? await send(req, reportsUnauthorized: false)) != nil
+        return (try? await send(req, reportsUnauthorized: false, retriesAuth: false)) != nil
     }
 
     /// Saves the chat's machine on the server, where Open WebUI's web app keeps it (`chat.machine_id`).
@@ -312,12 +455,47 @@ final class APIClient: Sendable {
 
     func sessionUser() async throws -> SessionUser { try await get("/api/v1/auths/") }
 
+    private func postUnretried<T: Decodable>(_ path: String, body: [String: String]) async throws -> T {
+        var req = request("POST", path)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(body)
+        return try JSONDecoder().decode(T.self, from: try await send(req, reportsUnauthorized: false, retriesAuth: false))
+    }
+
+    func createNativeSession(name: String) async throws -> SessionCredentials {
+        try await postUnretried("/api/v1/auths/sessions", body: ["name": name])
+    }
+
+    func createAuthorizationRequest(name: String, redirectURI: String, state: String, codeChallenge: String) async throws -> String {
+        let json: JSONValue = try await postUnretried("/api/v1/auths/sessions/requests", body: [
+            "name": name, "redirect_uri": redirectURI, "state": state, "code_challenge": codeChallenge
+        ])
+        guard let id = json["session_id"]?.string, !id.isEmpty else {
+            throw APIError(status: 0, message: "The server did not return a login request id.")
+        }
+        return id
+    }
+
+    func exchangeAuthorizationCode(sessionId: String, code: String, codeVerifier: String, redirectURI: String) async throws -> SessionCredentials {
+        try await postUnretried("/api/v1/auths/sessions/exchange", body: [
+            "session_id": sessionId, "code": code, "code_verifier": codeVerifier, "redirect_uri": redirectURI
+        ])
+    }
+
     func signOut() async {
+        let refresh = storedSession?.refreshToken
+        let primary = (storedSession?.isAccessTokenExpired(at: now()) == true ? refresh : nil) ?? token
+        func call(_ method: String, _ bearer: String?) async throws {
+            var req = request(method, "/api/v1/auths/signout")
+            if let bearer { req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
+            _ = try await send(req, reportsUnauthorized: false, retriesAuth: false)
+        }
         do {
-            _ = try await send(request("POST", "/api/v1/auths/signout"))
+            try await call("POST", primary)
+        } catch let error as APIError where error.status == 401 {
+            if let refresh, primary != refresh { try? await call("POST", refresh) }
         } catch let error as APIError where error.status == 405 {
-            // Open WebUI up to v0.8.12 signs out with GET.
-            _ = try? await send(request("GET", "/api/v1/auths/signout"))
+            try? await call("GET", primary)
         } catch {}
     }
 
@@ -603,12 +781,25 @@ final class APIClient: Sendable {
         throw APIError(status: 408, message: "The server is still processing the file. Try again in a moment.")
     }
 
+    /// The session token only goes to the server itself: same scheme, host and port (default ports filled in).
+    static func sameOrigin(_ a: URL, _ b: URL) -> Bool {
+        func origin(_ url: URL) -> (String, String, Int)? {
+            guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else { return nil }
+            let port = url.port ?? (scheme == "https" ? 443 : scheme == "http" ? 80 : -1)
+            return (scheme, host, port)
+        }
+        guard let x = origin(a), let y = origin(b) else { return false }
+        return x == y
+    }
+
     /// An image a reply links to: a data: URL's bytes, a path or link on this server fetched with the session,
     /// or a link elsewhere fetched without it (the token never leaves this server).
     func markdownImage(_ link: String) async throws -> Data {
         if link.hasPrefix("data:"), let comma = link.firstIndex(of: ",") {
             let header = link[..<comma], payload = String(link[link.index(after: comma)...])
-            let data = header.hasSuffix(";base64") ? Data(base64Encoded: payload) : payload.removingPercentEncoding?.data(using: .utf8)
+            let data = header.hasSuffix(";base64")
+                ? Data(base64Encoded: payload, options: .ignoreUnknownCharacters)
+                : payload.removingPercentEncoding?.data(using: .utf8)
             guard let data else { throw APIError(status: 0, message: "Couldn't read the image") }
             return data
         }
@@ -616,7 +807,11 @@ final class APIClient: Sendable {
               scheme == "https" || scheme == "http" else { throw APIError(status: 0, message: "Couldn't open the image") }
         var req = URLRequest(url: url)
         req.setValue("image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        if url.scheme == baseURL.scheme, url.host == baseURL.host, url.port == baseURL.port, let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if Self.sameOrigin(url, baseURL), let token {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            do { return try await send(req, reportsUnauthorized: false, retriesAuth: true) }
+            catch let error as APIError { throw APIError(status: error.status, message: "Couldn't load the image") }
+        }
         let (data, response) = try await URLSession.shared.data(for: req)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw APIError(status: (response as? HTTPURLResponse)?.statusCode ?? 0, message: "Couldn't load the image")
@@ -628,10 +823,11 @@ final class APIClient: Sendable {
     func fileContent(_ id: String) async throws -> (data: Data, name: String?, mimeType: String?) {
         var req = request("GET", "/api/v1/files/\(id)/content")
         req.setValue("*/*", forHTTPHeaderField: "Accept")
-        let (data, response) = try await URLSession.shared.data(for: req)
-        let http = response as? HTTPURLResponse
-        guard let http, (200..<300).contains(http.statusCode) else {
-            throw APIError(status: http?.statusCode ?? 0, message: "Couldn't open the file")
+        let (data, http): (Data, HTTPURLResponse)
+        do {
+            (data, http) = try await sendWithResponse(req, reportsUnauthorized: true, retriesAuth: true)
+        } catch let error as APIError {
+            throw APIError(status: error.status, message: "Couldn't open the file")
         }
         var name: String?
         if let disposition = http.value(forHTTPHeaderField: "Content-Disposition") {

@@ -14,6 +14,11 @@ final class StubServer: URLProtocol {
         set { lock.withLock { _bodies = newValue } }
     }
     nonisolated(unsafe) private static var _bodies: [String: Data] = [:]
+    /// Optional dynamic handler for tests that inspect headers, simulate failures or rotate tokens.
+    /// Return `nil` to fall back to `pagedRoutes`/`routes`, or throw an error to simulate a network failure.
+    nonisolated(unsafe) static var handler: ((URLRequest, Data?) throws -> (Int, String)?)?
+    /// Optional extra HTTP headers merged into stub responses (e.g. `Content-Disposition`).
+    nonisolated(unsafe) static var responseHeaders: [String: String] = [:]
     /// Routes whose answer waits for `release`; the waiting answers by route.
     nonisolated(unsafe) static var held: Set<String> = []
     nonisolated(unsafe) static var waiting: [String: () -> Void] = [:]
@@ -32,7 +37,29 @@ final class StubServer: URLProtocol {
         let key = "\(request.httpMethod ?? "GET") \(request.url?.path(percentEncoded: true) ?? "")"
         let page = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "page" }?.value }
         let pagedKey = page.map { key + "?page=" + $0 }
-        let (status, body): (Int, String) = {
+        var bodyData: Data?
+        if let data = request.httpBody {
+            bodyData = data
+            Self.lock.withLock { Self._bodies[key] = data }
+        } else if let stream = request.httpBodyStream {
+            stream.open(); defer { stream.close() }
+            var data = Data(), buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable { let n = stream.read(&buffer, maxLength: buffer.count); if n <= 0 { break }; data.append(buffer, count: n) }
+            bodyData = data
+            Self.lock.withLock { Self._bodies[key] = data }
+        }
+        let customAnswer: (Int, String)?
+        if let handler = Self.handler {
+            do {
+                customAnswer = try handler(request, bodyData)
+            } catch {
+                client?.urlProtocol(self, didFailWithError: error)
+                return
+            }
+        } else {
+            customAnswer = nil
+        }
+        let (status, body): (Int, String) = customAnswer ?? {
             if let pagedKey, let answer = Self.pagedRoutes[pagedKey] { return (200, answer) }
             // A page past those given: nothing more.
             if let page, page != "1", Self.pagedRoutes.keys.contains(where: { $0.hasPrefix(key + "?page=") }) {
@@ -40,14 +67,8 @@ final class StubServer: URLProtocol {
             }
             return Self.routes[key] ?? (404, #"{"detail":"Not Found"}"#)
         }()
-        if let data = request.httpBody { Self.lock.withLock { Self._bodies[key] = data } }
-        else if let stream = request.httpBodyStream {
-            stream.open(); defer { stream.close() }
-            var data = Data(), buffer = [UInt8](repeating: 0, count: 4096)
-            while stream.hasBytesAvailable { let n = stream.read(&buffer, maxLength: buffer.count); if n <= 0 { break }; data.append(buffer, count: n) }
-            Self.lock.withLock { Self._bodies[key] = data }
-        }
-        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+        let headers = ["Content-Type": "application/json"].merging(Self.responseHeaders) { _, new in new }
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!
         let answer = { [client] in
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(body.utf8))

@@ -12,9 +12,8 @@ struct SSOProvider: Identifiable, Hashable {
     var loginURL: URL { server.appending(path: "oauth/\(id)/login") }
 }
 
-/// Single sign-on in a web view of its own: the provider's pages, then Open WebUI's own (an authenticator
-/// step when the admin requires one). Open WebUI ends a single sign-on by setting the session as its
-/// `token` cookie, which is read here and checked with the server; nothing the pages store outlives the sheet.
+/// Single sign-on in a web view of its own: on Open WebUI v0.14.2+ uses PKCE device authorization
+/// for a renewable native session; on older servers falls back to reading Open WebUI's `token` cookie.
 struct SSOSignInSheet: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
@@ -22,32 +21,62 @@ struct SSOSignInSheet: View {
     var failed: (String) -> Void
     @State private var host = ""
     @State private var checking = false
+    @State private var target: (url: URL, request: PKCEAuthRequest?)?
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Sign in with \(provider.name)").font(.headline)
-                    // Which site is asking, since a web view has no address bar.
                     Text(host).font(.caption).foregroundStyle(Palette.secondaryStyle).lineLimit(1)
                         .accessibilityIdentifier("sso.host")
                 }
                 Spacer()
-                if checking { ProgressView().controlSize(.small) }
-                // Not while a session is being checked: it would sign in behind the closed sheet.
+                if checking || target == nil { ProgressView().controlSize(.small) }
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(checking)
             }
             .padding(12)
             Divider()
-            SSOWebView(url: provider.loginURL, server: provider.server, host: $host, token: { token in await take(token) }) {
-                // Open WebUI's own page says the account waits for approval: say it on the sign-in page.
-                failed(AppModel.pendingMessage)
-                dismiss()
+            if let target {
+                SSOWebView(url: target.url, server: provider.server, host: $host, deviceAuth: target.request,
+                           token: { await take($0) },
+                           onCode: { req, code in await completeDeviceAuth(req, code: code) },
+                           onError: { failed($0); dismiss() },
+                           pending: { failed(AppModel.pendingMessage); dismiss() })
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         #if os(macOS)
         .frame(width: 520, height: 680)
         #endif
+        .task { await prepare() }
+    }
+
+    private func prepare() async {
+        guard target == nil else { return }
+        do {
+            if let started = try await app.beginSSODeviceAuthorization(for: provider) {
+                target = (started.url, started.request)
+            } else {
+                target = (provider.loginURL, nil)
+            }
+        } catch {
+            guard !Task.isCancelled, !ErrorText.isCancellation(error.localizedDescription) else { return }
+            failed((error as? APIError)?.message ?? error.localizedDescription)
+            dismiss()
+        }
+    }
+
+    private func completeDeviceAuth(_ request: PKCEAuthRequest, code: String) async {
+        checking = true
+        defer { checking = false }
+        do {
+            try await app.completeSSODeviceAuthorization(request, code: code, server: provider.server)
+        } catch {
+            failed((error as? APIError)?.message ?? error.localizedDescription)
+        }
+        dismiss()
     }
 
     /// Whether `token` is the server's session: signs in with it and closes, or leaves the pages to go on.
@@ -114,7 +143,10 @@ private struct SSOWebView {
     var url: URL
     var server: URL
     @Binding var host: String
+    var deviceAuth: PKCEAuthRequest?
     var token: (String) async -> Bool
+    var onCode: (PKCEAuthRequest, String) async -> Void
+    var onError: (String) -> Void
     var pending: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -125,9 +157,8 @@ private struct SSOWebView {
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
-        config.websiteDataStore.httpCookieStore.add(context.coordinator)
+        if deviceAuth == nil { config.websiteDataStore.httpCookieStore.add(context.coordinator) }
         context.coordinator.view = view
-        // Open WebUI's pages move on without a load (a single-page app), so the address itself is watched.
         context.coordinator.address = view.observe(\.url) { [weak coordinator = context.coordinator] _, _ in
             Task { @MainActor in coordinator?.moved() }
         }
@@ -145,6 +176,24 @@ private struct SSOWebView {
         private var done = false
 
         init(_ parent: SSOWebView) { self.parent = parent }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+            guard let request = parent.deviceAuth, let url = navigationAction.request.url else { decisionHandler(.allow); return }
+            do {
+                guard let code = try PKCE.parseCallback(url, expectedRedirectURI: request.redirectURI, expectedState: request.state) else {
+                    decisionHandler(.allow); return
+                }
+                decisionHandler(.cancel)
+                guard !done else { return }
+                done = true
+                Task { await parent.onCode(request, code) }
+            } catch {
+                done = true
+                decisionHandler(.cancel)
+                parent.onError((error as? APIError)?.message ?? error.localizedDescription)
+            }
+        }
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
             parent.host = webView.url?.host() ?? ""
@@ -174,7 +223,9 @@ private struct SSOWebView {
         }
 
         private func check(_ store: WKHTTPCookieStore) {
-            guard !done else { return }
+            // In PKCE device auth mode, let Open WebUI's browser flow complete `/authorize` and redirect
+            // to our loopback callback instead of stealing the short-lived browser `token` cookie.
+            guard !done, parent.deviceAuth == nil else { return }
             // A cookie set while the last ones were being read or checked: look again after.
             guard !checking else { again = true; return }
             if case .authenticator = SSOPage(view?.url, server: parent.server) { return }
