@@ -4,6 +4,10 @@ import SwiftUI
 struct LindaApp: App {
     @State private var app = AppModel()
 
+    #if os(macOS)
+    @StateObject private var updater = AppUpdater()
+    #endif
+
     #if DEBUG && os(macOS)
     init() {
         // LINDA_OP_PROBE: can op start in this build (for example under the App Sandbox)?
@@ -27,6 +31,7 @@ struct LindaApp: App {
                 .tint(app.look.theme?.accent)
                 .preferredColorScheme(app.effectiveColorScheme)
                 #if os(macOS)
+                .environmentObject(updater)
                 .background(ThemedWindow(theme: app.look.theme))
                 #endif
                 .task { await app.start() }
@@ -54,6 +59,10 @@ struct LindaApp: App {
         #if os(macOS)
         .defaultSize(width: 1180, height: 780)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { updater.checkForUpdates() }
+                    .disabled(!updater.canCheckForUpdates)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("New Chat") { app.newChat() }
                     .keyboardShortcut("n")

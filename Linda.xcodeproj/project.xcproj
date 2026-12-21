@@ -13,6 +13,11 @@
   "packages": [
     {
       "kind": "remote",
+      "repository": "https://github.com/sparkle-project/Sparkle",
+      "version": { "version-range-min": "2.7.0", "version-range-max": "3.0.0" },
+    },
+    {
+      "kind": "remote",
       "repository": "https://github.com/mgriebling/SwiftMath",
       "version": { "version-range-min": "1.8.0", "version-range-max": "2.0.0" },
     },
@@ -46,9 +51,11 @@
       "product": "Products/Linda.app",
       "product-type": "application",
       "package-product-members": [
+        { "product-name": "Sparkle", "build-phase": { "build-phase": "frameworks", "platforms": [ "macos" ] } },
         { "product-name": "SwiftMath", "build-phase": { "build-phase": "frameworks" } },
       ],
       "dependencies": [
+        { "kind": "package", "product-name": "Sparkle", "platforms": [ "macos" ] },
         { "kind": "package", "product-name": "SwiftMath" },
       ],
       "build-phases": [

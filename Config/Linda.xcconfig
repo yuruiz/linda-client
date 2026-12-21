@@ -16,6 +16,11 @@ LINDA_DEFAULT_SERVER =
 // 1Password vault name suggested in Settings › Secrets (Mac only). Empty leaves it blank.
 LINDA_OP_VAULT =
 
+// Sparkle updates (Mac only). Leave empty to disable updates.
+// xcconfig treats "//" as a comment, so write URLs as https:/$()/your.server.example/appcast.xml
+LINDA_SUFEED_URL =
+LINDA_SUPUBLIC_ED_KEY =
+
 // App icon. Archives (TestFlight, the notarized DMG) get the real icon; every other build
 // (Xcode Run, xcodebuild build, local installs, tests) gets the purple AppIcon-Dev, so a
 // development copy can be told apart from a release one. Archiving runs with ACTION = archive, then install.
