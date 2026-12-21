@@ -59,7 +59,7 @@ extension SettingsPane {
         case .account: "account profile name bio gender birth date email role password api key log out sign out"
         case .server: "server address url open webui version connection live updates admin"
         case .secrets: "secrets 1password vault service account token api key op password"
-        case .general: "general default model send return code interpreter title tags follow-up suggestions web search copy clipboard"
+        case .general: "general default model send return code interpreter title tags follow-up suggestions web search copy clipboard check for updates automatic downloads automatically download and install updates version build sparkle"
         case .appearance: "appearance theme themes colors dark light mode accent color font serif text size width spacing bubbles greeting dusk neon caduceus workbench ember tide phosphor parchment"
         case .reader: "reader view theme sepia font zoom text size summarize article"
         case .slides: "slides slide deck presentation themes theme default colors fonts brand palette"
@@ -390,6 +390,9 @@ struct SettingsNotice: View {
 // MARK: - Panes
 
 private struct GeneralSettings: View {
+    #if os(macOS)
+    @EnvironmentObject private var updater: AppUpdater
+    #endif
     @Environment(AppModel.self) private var app
     @AppStorage("menubar.enabled") private var menuBarItem = true
     @AppStorage("documents.enabled") private var documents = true
@@ -441,6 +444,20 @@ private struct GeneralSettings: View {
                 }
             }
             #if os(macOS)
+            SettingsGroup("Updates") {
+                SettingRow("Linda \(updater.version)", detail: updater.status) {
+                    Button("Check for Updates…") { updater.checkForUpdates() }
+                        .buttonStyle(SettingButtonStyle()).disabled(!updater.canCheckForUpdates)
+                }
+                SettingRow("Automatically check for updates") {
+                    Toggle("Automatically check for updates", isOn: $updater.automaticallyChecksForUpdates)
+                        .labelsHidden().toggleStyle(.switch).disabled(!updater.isConfigured)
+                }
+                SettingRow("Automatically download and install updates") {
+                    Toggle("Automatically download and install updates", isOn: $updater.automaticallyDownloadsUpdates)
+                        .labelsHidden().toggleStyle(.switch).disabled(!updater.automaticallyChecksForUpdates)
+                }
+            }
             SettingsGroup("Screenshot and ask") {
                 SettingRow("Menu bar item", detail: "Ask about part of your screen from anywhere. Shortcut: \(QuickAsk.shortcut). The first capture asks for Screen Recording permission.") {
                     Toggle("Menu bar item", isOn: $menuBarItem).labelsHidden().toggleStyle(.switch)

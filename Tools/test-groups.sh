@@ -32,7 +32,7 @@ groups[library]="LibraryTests"
 groups[sidebar-search]="SidebarOrganizationTests"
 groups[sidebar-rows]="SidebarOrganizationTests SidebarRowHoverTests WorkingChatTests"
 groups[folders]="SidebarOrganizationTests"
-groups[settings]="UserSettingsTests"
+groups[settings]="UserSettingsTests AppUpdaterTests"
 groups[themes]="AppThemeTests"                         # the app's color themes (Settings › Appearance)
 groups[plugins]="PluginEventTests PluginModelTests ValveFieldTests ScriptRunnerTests PluginStabilityTests SkillTests SecretsProcessTests"
 groups[workspace]="WorkspaceTests SkillTests"
@@ -67,7 +67,7 @@ group_for() {
     *AppModel*|*Keychain*|*LindaApp*) echo sign-in-session ;;
     *Plugin*|*Valve*|*Skill*|*Secrets*) echo plugins ;;
     *Workspace*) echo workspace ;;
-    *Settings*) echo settings ;;
+    *Settings*|*AppUpdater*) echo settings ;;
     *APIClient*|*Socket*|*JSON*|*Session*) echo network ;;
     LindaTests/*) basename "$1" .swift ;;
   esac

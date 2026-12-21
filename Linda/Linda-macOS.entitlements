@@ -10,6 +10,12 @@
 	<true/>
 	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
+	<!-- Sparkle's installer status and installation services. -->
+	<key>com.apple.security.temporary-exception.mach-lookup.global-name</key>
+	<array>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER)-spks</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER)-spki</string>
+	</array>
 	<!-- Lets Linda run the 1Password CLI (op) for the shared secrets vault. -->
 	<key>com.apple.security.temporary-exception.files.absolute-path.read-only</key>
 	<array>

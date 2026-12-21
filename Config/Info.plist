@@ -6,6 +6,12 @@
 	<string>$(LINDA_DEFAULT_SERVER)</string>
 	<key>LindaDefaultVault</key>
 	<string>$(LINDA_OP_VAULT)</string>
+	<key>SUFeedURL</key>
+	<string>$(LINDA_SUFEED_URL)</string>
+	<key>SUPublicEDKey</key>
+	<string>$(LINDA_SUPUBLIC_ED_KEY)</string>
+	<key>SUEnableInstallerLauncherService</key>
+	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>

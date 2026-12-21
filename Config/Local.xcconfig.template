@@ -7,3 +7,8 @@ LINDA_BUNDLE_ID = com.yourname.linda
 // "//" starts a comment in xcconfig files, so write the URL as https:/$()/host
 LINDA_DEFAULT_SERVER = https:/$()/openwebui.example.com
 LINDA_OP_VAULT =
+
+// Optional Sparkle updates (Mac only). Leave both empty to disable updates.
+// "//" starts a comment, so write the URL as https:/$()/host
+// LINDA_SUFEED_URL = https:/$()/github.com/OWNER/REPO/releases/latest/download/appcast.xml
+// LINDA_SUPUBLIC_ED_KEY = PUBLIC_KEY_FROM_GENERATE_KEYS

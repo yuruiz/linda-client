@@ -17,7 +17,7 @@ Linda signs in to your own Open WebUI server and gives you chats, models, tools 
 
 ## Download
 
-Get the latest signed and notarized Mac app from [Releases](https://github.com/mubranch/linda-client/releases/latest). Open the `.dmg` and drag Linda to Applications.
+Get the latest signed and notarized Mac app from [the upstream mubranch/linda-client releases](https://github.com/mubranch/linda-client/releases/latest). Open the `.dmg` and drag Linda to Applications.
 
 ## Features
 
@@ -80,6 +80,8 @@ Get the latest signed and notarized Mac app from [Releases](https://github.com/m
    | `LINDA_BUNDLE_ID` | A bundle identifier that's unique to your team |
    | `LINDA_DEFAULT_SERVER` | Optional. The server the sign-in screen starts with. Write it as `https:/$()/your.server` because `//` starts a comment in xcconfig files |
    | `LINDA_OP_VAULT` | Optional. The 1Password vault name suggested in Settings |
+   | `LINDA_SUFEED_URL` | Optional. The Mac update feed, written as `https:/$()/github.com/OWNER/REPO/releases/latest/download/appcast.xml` |
+   | `LINDA_SUPUBLIC_ED_KEY` | Optional. The Sparkle EdDSA public key that verifies Mac updates |
 
    `Config/Local.xcconfig` is gitignored, so your values stay on your machine.
 3. Open `Linda.xcodeproj` and run the `Linda` scheme, or build from the command line:
@@ -93,6 +95,23 @@ Run the unit tests with:
 ```bash
 xcodebuild -scheme Linda -destination 'platform=macOS' test
 ```
+
+## Mac updates and releases
+
+Linda uses [Sparkle](https://sparkle-project.org/) on macOS. Leave the two update settings empty to disable updates. Configured builds can check for updates from the Linda menu or Settings → General → Updates.
+
+To publish a build, install GitHub CLI, sign in with `gh auth login`, and have a Developer ID Application certificate for your team. Resolve the project’s packages in Xcode. The Sparkle tools are in the project’s DerivedData folder under `SourcePackages/artifacts/sparkle/Sparkle/bin`. Run `generate_keys -p` there to read the public key. For a new feed without a signing key, run `generate_keys` once. Keep the signing key in Keychain and use the same key for later releases. Set the public key and feed URL in `Config/Local.xcconfig`.
+
+For builds you sign and publish yourself, the script defaults to the `yuruiz/linda-client` fork. Use `--repo OWNER/REPO` to select your own fork. Set `LINDA_SUFEED_URL` to `https:/$()/github.com/OWNER/REPO/releases/latest/download/appcast.xml` for that same repository.
+
+Increment both `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION`, commit the changes and push to the target repository. Publication requires a clean working tree. Any existing local or remote `v<version>` tag must point to the commit you are building. Store credentials once with `xcrun notarytool store-credentials Linda`, then check the destination and publish.
+
+```bash
+Tools/release.sh --dry-run --repo OWNER/REPO
+Tools/release.sh --notary-profile Linda --repo OWNER/REPO
+```
+
+The script signs and notarizes the DMG, verifies the signed appcast entry, and publishes both to the GitHub release for `v<version>`. Use `--keep-history` on subsequent releases to include the previous feed. For a local test, run `Tools/release.sh --skip-notarize --skip-upload` and inspect the files under `build/`. See `Tools/release.sh --help` for all options.
 
 ## Optional: 1Password
 
